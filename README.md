@@ -1,5 +1,3 @@
-> 2026-10-21 compatibility build: ER App 1.17.2 / EXE 2.7.2.0. The candidate in `dist/er-1.17.2/` passed automated checks and is installed in the main `_GoldenAge` Mod. In-game acceptance is pending. Current spec, hashes, rollback and evidence: [1.17.2 build record](../../Topics/Gameplay/bug-er-1-17-2-dll-compat/build.md). Earlier version/publication notes below retain their original scope.
-
 # Nightreign Style HUD
 
 Experimental Elden Ring / Nightreign-style HUD DLL built on top of `fromsoftware-rs`.
@@ -59,14 +57,13 @@ assumed without a verified executable. See the
 
 ## Runtime Overview
 
-### Local HUD / map-refresh fix (2026-09-24)
+### HUD visibility and map transitions
 
 On verified WW 2.7.1.0, HUD visibility uses the native loading request throughout
 the loading screen. Passive retirement availability no longer hides the entire
 HUD. Map refresh clears Recluse elements, prepared magic and stale target caches;
 native output cleanup waits for the new player. Opening ordinary menus preserves
-the slots. See [diagnosis and validation](docs/hud-map-refresh/build.md) for local
-build/deployment status and the user's in-game acceptance of these fixes.
+the slots.
 
 The DLL reads player and enemy state every frame, draws the custom HUD with
 `hudhook`, and uses Speffects as the main bridge between parameter-side logic,
@@ -335,7 +332,7 @@ runtime writes `880005` for ultimate readiness.
     implementation: after death, expiry (including the existing 1s exit-animation
     wait), or role change, unregister and detach at FrameEnd, wait for native
     references to drain for two observations, then destruct and free through
-    the owning allocator. This is built locally and awaits in-game acceptance.
+    the owning allocator.
   - Cleanup continues after leaving Revenant, including a creation request that
     had not yet bound. New passive spawns wait while retirement is pending.
   - Loading/world/player transitions invalidate old bindings. Detached objects
@@ -345,7 +342,7 @@ runtime writes `880005` for ultimate readiness.
     free is `outcome=destroyed retirement=frame-end-drained`; `phase=staged`
     or `phase=detached` alone does not prove memory was released.
   - This code is included in the HUD DLL; installing Summon separately is not
-    required for the passive cleanup. See [the build record](docs/revenant-passive-retirement/build.md).
+    required for the passive cleanup.
 
 ### Recluse
 
@@ -492,8 +489,7 @@ runtime writes `880005` for ultimate readiness.
     Invalid/vertical/zero vectors or unverified executable layouts yield no
     bearing marker, while the existing trigger/Atk behavior is preserved.
     New requests and enhanced-skill exit clear all nine direction markers.
-    No debug HUD is added. This new feature is NOT in compatibility release
-    v0.3.2; in-game melee/projectile/side/cleanup acceptance remains pending.
+    No debug HUD is added. This feature is not included in compatibility release v0.3.2.
     Special native branches may change data after our entry snapshot, so full
     equality with every normal-pipeline getter result is not yet claimed.
 - Ultimate:
