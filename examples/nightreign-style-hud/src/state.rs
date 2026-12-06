@@ -22,6 +22,7 @@ struct HudSnapshot {
     recluse_lock_element: Option<RecluseElement>,
     recluse_lock_pos: Option<[f32; 2]>,
     recluse_lock_debug_points: LockDebugPoints,
+    recluse_nearby_marks: [Option<(RecluseElement, [f32; 2])>; RECLUSE_MARK_MAX_TARGETS],
     recluse_blood_debug: RecluseBloodDebug,
     scholar_observing: bool,
     scholar_targets: [ScholarTargetSnapshot; SCHOLAR_SCAN_MAX_TARGETS],
@@ -61,6 +62,9 @@ struct TeammateResurrectionAccumulationSnapshot {
 enum WylderHookshotNativeResult {
     PullEnemy,
     PullToEnemy,
+    /// Aimed at map geometry (no enemy): fly to the aimed point. Added for the NR port
+    /// (Transplantation feat-nr-nightfarers-to-er): NR env(412) == 11.
+    PullToMap,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -353,17 +357,30 @@ struct ChargeState {
     role: Option<Role>,
     skill_layers: [f32; 2],
     ultimate: f32,
+    /// build.md B70: meters of the last active role, given back when the same role returns (death, reload, loading).
+    saved_meters: Option<(Role, [f32; 2], f32)>,
+    /// build.md B72: last cleanup of the role outputs while no role is active.
+    role_outputs_cleared_at: Option<Instant>,
     last_update: Instant,
     last_skill_consume: Instant,
     last_recluse_absorb: Instant,
     last_hit_gain: Instant,
     last_kill_gain: Instant,
     last_critical_gain: Instant,
+    last_ultimate_discount: Instant,
     last_damage_log: Instant,
     undertaker_buff_end: Option<Instant>,
     undertaker_buff_duration: f32,
+    /// build.md B58: start of the running trance buff and the raw skill press-edge count at that time.
+    undertaker_buff_start: Instant,
+    undertaker_press_mark: u64,
+    /// build.md B67: ultimate charge the hits of the running trance would give (NR CSChrTransModule tier amount).
+    undertaker_trance_charge: f32,
+    undertaker_tier2_applied: bool,
     undertaker_auto_end_pending: bool,
     undertaker_free_ultimate_end: Option<Instant>,
+    /// build.md B68: last 880021 of the local Undertaker (guard against its own 709300 broadcast).
+    undertaker_last_own_ultimate: Option<Instant>,
     executor_transform_end: Option<Instant>,
     executor_auto_end_pending: bool,
     recluse_elements: [Option<RecluseElement>; 3],
@@ -374,6 +391,7 @@ struct ChargeState {
     recluse_lock_debug_points: LockDebugPoints,
     ironeye_weakness_marks: HashMap<FieldInsHandle, IroneyeWeaknessMark>,
     ironeye_weakness_bursts: Vec<IroneyeWeaknessBurst>,
+    ironeye_ult_poison: IroneyeUltPoison,
     scholar_targets: HashMap<FieldInsHandle, ScholarTargetState>,
     scholar_observing: bool,
     scholar_debug: ScholarScanDebug,
@@ -381,7 +399,13 @@ struct ChargeState {
     scholar_damage_numbers: Vec<ScholarDamageNumber>,
     scholar_native_damage_ignores: HashMap<FieldInsHandle, (i32, Instant)>,
     scholar_enemy_effect_targets: Vec<FieldInsHandle>,
+    /// build.md B80: enemies that got the relic damage-over-time 7036401 for their current link.
+    scholar_link_dotted: Vec<FieldInsHandle>,
+    /// build.md B80: animation-start triggers of relic effects.
+    relic_triggers: RelicTriggers,
+    executor_deflect: ExecutorDeflectPoise,
     duchess_snapshots: HashMap<usize, DuchessReplaySnapshot>,
+    duchess_pending: Vec<PendingDuchessHit>,
     recluse_blood_brands: HashMap<FieldInsHandle, RecluseBloodBrand>,
     recluse_blood_pending_damage: Vec<RecluseBloodDamageEvent>,
     recluse_blood_debug: RecluseBloodDebug,
@@ -408,6 +432,9 @@ struct ChargeState {
     revenant_known_buddy_handles: Vec<FieldInsHandle>,
     revenant_bind_baseline: Vec<FieldInsHandle>,
     revenant_pending_summon_bind: Option<usize>,
+    /// B88: a family trigger while another summon (spirit ash) was out only recalls it natively; the member to
+    /// summon once it is gone, and seconds waited.
+    revenant_resummon_after_foreign: Option<(usize, f32, f32)>,
     revenant_map_refresh_cleanup_pending: bool,
     revenant_cleanup_generation: u64,
     revenant_converted_souls: HashMap<u32, RevenantConvertedSoul>,
@@ -480,17 +507,25 @@ impl ChargeState {
             role: None,
             skill_layers: [0.0, 0.0],
             ultimate: 0.0,
+            saved_meters: None,
+            role_outputs_cleared_at: None,
             last_update: now,
             last_skill_consume: now - Duration::from_secs_f32(SKILL_CONSUME_INTERVAL),
             last_recluse_absorb: now - Duration::from_secs_f32(RECLUSE_ABSORB_INTERVAL),
             last_hit_gain: now - Duration::from_secs_f32(ULTIMATE_HIT_GAIN_INTERVAL),
             last_kill_gain: now - Duration::from_secs_f32(ULTIMATE_KILL_GAIN_INTERVAL),
             last_critical_gain: now - Duration::from_secs_f32(ULTIMATE_CRITICAL_GAIN_INTERVAL),
+            last_ultimate_discount: now - Duration::from_secs_f32(ULTIMATE_DISCOUNT_INTERVAL),
             last_damage_log: now,
             undertaker_buff_end: None,
             undertaker_buff_duration: UNDERTAKER_BUFF_SECONDS,
+            undertaker_buff_start: now,
+            undertaker_press_mark: 0,
+            undertaker_trance_charge: 0.0,
+            undertaker_tier2_applied: false,
             undertaker_auto_end_pending: false,
             undertaker_free_ultimate_end: None,
+            undertaker_last_own_ultimate: None,
             executor_transform_end: None,
             executor_auto_end_pending: false,
             recluse_elements: [None, None, None],
@@ -501,6 +536,7 @@ impl ChargeState {
             recluse_lock_debug_points: [None; 5],
             ironeye_weakness_marks: HashMap::new(),
             ironeye_weakness_bursts: Vec::new(),
+            ironeye_ult_poison: IroneyeUltPoison::default(),
             scholar_targets: HashMap::new(),
             scholar_observing: false,
             scholar_debug: ScholarScanDebug::default(),
@@ -508,7 +544,11 @@ impl ChargeState {
             scholar_damage_numbers: Vec::new(),
             scholar_native_damage_ignores: HashMap::new(),
             scholar_enemy_effect_targets: Vec::new(),
+            scholar_link_dotted: Vec::new(),
+            relic_triggers: RelicTriggers::default(),
+            executor_deflect: ExecutorDeflectPoise::default(),
             duchess_snapshots: HashMap::new(),
+            duchess_pending: Vec::new(),
             recluse_blood_brands: HashMap::new(),
             recluse_blood_pending_damage: Vec::new(),
             recluse_blood_debug: RecluseBloodDebug::default(),
@@ -535,6 +575,7 @@ impl ChargeState {
             revenant_known_buddy_handles: Vec::new(),
             revenant_bind_baseline: Vec::new(),
             revenant_pending_summon_bind: None,
+            revenant_resummon_after_foreign: None,
             revenant_map_refresh_cleanup_pending: false,
             revenant_cleanup_generation: 0,
             revenant_converted_souls: HashMap::new(),
@@ -546,7 +587,7 @@ impl ChargeState {
         }
     }
 
-    fn sync(&mut self, now: Instant) -> Option<HudSnapshot> {
+    fn sync(&mut self, now: Instant, hud_visible: bool) -> Option<HudSnapshot> {
         let delta = (now - self.last_update).as_secs_f32().clamp(0.0, 0.25);
         self.last_update = now;
         self.resurrection_accumulation = ResurrectionAccumulationSnapshot::default();
@@ -603,13 +644,16 @@ impl ChargeState {
         let role = active_role_from_effects(&active_effects);
         let damage_hook_events = drain_damage_hook_events();
         self.update_recluse_blood_song(world_chr_man, now, &damage_hook_events);
-        self.update_wylder_hookshot_native_resolution(world_chr_man, &active_effects);
-        self.update_wylder_hookshot_movement_stop(
-            world_chr_man,
-            &active_effects,
-            role == Some(Role::Wylder),
-            now,
-        );
+        // Nightreign-native hookshot (nr_fookshot.rs) replaces the SpEffect protocol 883120..883129.
+        if !NATIVE_FOOKSHOT {
+            self.update_wylder_hookshot_native_resolution(world_chr_man, &active_effects);
+            self.update_wylder_hookshot_movement_stop(
+                world_chr_man,
+                &active_effects,
+                role == Some(Role::Wylder),
+                now,
+            );
+        }
         sync_precision_calibration_outputs(world_chr_man, &active_effects);
         set_revenant_summon_range_hook_active(role == Some(Role::Revenant));
         if role != self.role {
@@ -624,7 +668,14 @@ impl ChargeState {
                     self.clear_revenant_converted_souls(world_chr_man);
                 }
             }
+            if let Some(old_role) = self.role {
+                self.saved_meters = Some((old_role, self.skill_layers, self.ultimate));
+            }
             self.reset_for_role(role);
+            self.role_outputs_cleared_at = None;
+            if let Some(new_role) = role {
+                self.start_role_meters(new_role);
+            }
         }
 
         let Some(role) = role else {
@@ -635,11 +686,17 @@ impl ChargeState {
             self.scholar_native_damage_ignores.clear();
             self.scholar_enemy_effect_targets.clear();
             self.duchess_snapshots.clear();
+            duchess_phantom_clear(world_chr_man);
             self.ironeye_weakness_marks.clear();
             self.ironeye_weakness_bursts.clear();
             let player = world_chr_man.main_player.as_mut()?;
-            remove_all_role_outputs(player);
-            remove_revenant_summon_death_effects_from_player(player);
+            // build.md B72: every frame this was 100+ engine removes of effects that are not there; on the change
+            // to no role and then once a second is enough (nothing else applies role outputs without a role).
+            if self.role_outputs_cleared_at.is_none_or(|t| (now - t).as_secs_f32() >= 1.0) {
+                remove_all_role_outputs(player);
+                remove_revenant_summon_death_effects_from_player(player);
+                self.role_outputs_cleared_at = Some(now);
+            }
             return None;
         };
 
@@ -671,15 +728,20 @@ impl ChargeState {
         self.revenant_skill_move_hud =
             role == Role::Revenant && active_effects.contains(&SP_REVENANT_SKILL_MOVE_HUD);
         self.update_scholar_sympathy(world_chr_man, role, &active_effects, locked_on_enemy, now);
-        self.update_ironeye_weakness(world_chr_man, role, now, &damage_hook_events);
-        self.update_duchess_replay_history(world_chr_man, role);
+        self.update_ironeye_weakness(world_chr_man, role, now);
+        self.ironeye_ult_poison.update(world_chr_man, role);
+        self.update_duchess_replay_history(world_chr_man, role, now);
+        self.executor_deflect.update(world_chr_man, role);
+        // Transplantation B50: NR Restage phantom (duchess_phantom.rs).
+        duchess_phantom_frame(world_chr_man, role == Role::Duchess, now);
         if role == Role::Revenant {
             patch_revenant_buddy_stones_once();
         }
         self.update_revenant_summons(world_chr_man, role, &active_effects, delta);
         self.update_revenant_passive(world_chr_man, role, now);
         if role == Role::Revenant {
-            let revenant_buddy_handles = revenant_buddy_group_handles(world_chr_man);
+            // B88: only the family's native summon HUD is hidden; an item spirit ash keeps its own
+            let revenant_buddy_handles = revenant_split_foreign_buddies(world_chr_man).0;
             hide_revenant_native_summon_hud(&revenant_buddy_handles);
         }
         let world_chr_man_ptr = world_chr_man as *mut WorldChrMan;
@@ -688,6 +750,19 @@ impl ChargeState {
         self.log_damage_diagnostics(now);
         self.advance_skill(config, now, delta);
         self.advance_ultimate(config, now, delta);
+        let anim = crate::nightfarer_input::current_anim(player).0 % 1_000_000;
+        crate::nightfarer_input::set_ultimate_hold_blocked(guardian_hold_step(
+            config.role,
+            anim,
+            &mut self.ultimate,
+            delta,
+        ));
+        if config.role == Role::Raider {
+            if crate::revenant_cleanup::log_enabled() {
+                raider_stele_diag(player, anim, now);
+            }
+        }
+        self.apply_debug_full_meters(config);
         self.apply_pending_undertaker_events(player, config);
         self.apply_pending_executor_events(player, config);
         self.clear_recluse_transient_outputs(player, config, now);
@@ -702,14 +777,62 @@ impl ChargeState {
             now,
         );
         self.sync_output_speffects(player, config);
+        self.relic_triggers.update(player, config.role);
+        // Transplantation B56: NR arms the trance auto-dodge on the enhanced-trance row 709010 (nightreign.exe 0x498c50),
+        // whoever runs the clock (this DLL's 15 s buff, or the HKS core's own clock when the gauge was not full).
         set_undertaker_auto_dodge_armed(
-            config.role == Role::Undertaker
-                && self.undertaker_buff_end.is_some()
-                && self.undertaker_buff_duration >= UNDERTAKER_ENHANCED_BUFF_SECONDS
-                && chr_has_speffect(&player.chr_ins, SP_UNDERTAKER_ENHANCED_SKILL_BUFF),
+            config.role == Role::Undertaker && chr_has_speffect(&player.chr_ins, SP_NR_ENHANCED_TRANCE),
         );
+        if config.role == Role::Undertaker {
+            let (buff, buff_left) = match self.undertaker_buff_end {
+                Some(end) => (
+                    if self.undertaker_buff_duration >= UNDERTAKER_ENHANCED_BUFF_SECONDS { 2 } else { 1 },
+                    end.saturating_duration_since(now).as_secs_f32(),
+                ),
+                None => (0, 0.0),
+            };
+            if crate::revenant_cleanup::log_enabled() {
+                log_undertaker_trance_state(player, buff, buff_left, self.skill_layers[0]);
+            }
+        } else {
+            reset_undertaker_trance_log();
+        }
 
-        Some(self.snapshot(world_chr_man, config, action_pressed, now))
+        for hit in due_duchess_hits(&mut self.duchess_pending, now) {
+            Self::apply_duchess_replay(world_chr_man, hit.target, hit.damage_module, hit.payload);
+        }
+        Some(self.snapshot(world_chr_man, config, action_pressed, now, hud_visible))
+    }
+
+    /// build.md B70 (user 2026-11-24: "after becoming a Nightfarer the skill and ultimate keys do nothing"; with the
+    /// release meters both started at 0 on every role change, and a death/reload re-applies the role marker, so it
+    /// emptied them again). The same role coming back keeps its meters; a newly chosen role starts with the skill ready
+    /// (NR: available at the start of an expedition) and an empty ultimate gauge.
+    fn start_role_meters(&mut self, role: Role) {
+        match self.saved_meters {
+            Some((saved_role, layers, ultimate)) if saved_role == role => {
+                self.skill_layers = layers;
+                self.ultimate = ultimate;
+            }
+            _ => {
+                self.skill_layers = [1.0, 1.0];
+                self.ultimate = 0.0;
+            }
+        }
+    }
+
+    /// nightfarer_debug.ini `full_meters=1`: skill and ultimate always ready (tests only; the Undertaker trance and the
+    /// Executor transformation keep their own clocks).
+    fn apply_debug_full_meters(&mut self, config: &RoleConfig) {
+        if !*DEBUG_FULL_METERS {
+            return;
+        }
+        if !(config.skill_kind == SkillKind::UndertakerBuff && self.undertaker_buff_end.is_some()) {
+            self.skill_layers = [1.0, 1.0];
+        }
+        if self.executor_transform_end.is_none() {
+            self.ultimate = 1.0;
+        }
     }
 
     fn reset_for_role(&mut self, role: Option<Role>) {
@@ -725,10 +848,13 @@ impl ChargeState {
             self.last_update - Duration::from_secs_f32(ULTIMATE_KILL_GAIN_INTERVAL);
         self.last_critical_gain =
             self.last_update - Duration::from_secs_f32(ULTIMATE_CRITICAL_GAIN_INTERVAL);
+        self.last_ultimate_discount =
+            self.last_update - Duration::from_secs_f32(ULTIMATE_DISCOUNT_INTERVAL);
         self.undertaker_buff_end = None;
         self.undertaker_buff_duration = UNDERTAKER_BUFF_SECONDS;
         self.undertaker_auto_end_pending = false;
         self.undertaker_free_ultimate_end = None;
+        self.undertaker_last_own_ultimate = None;
         self.executor_transform_end = None;
         self.executor_auto_end_pending = false;
         self.recluse_elements = [None, None, None];
@@ -750,7 +876,7 @@ impl ChargeState {
         self.scholar_damage_numbers.clear();
         self.scholar_native_damage_ignores.clear();
         self.scholar_enemy_effect_targets.clear();
-        self.duchess_snapshots.clear();
+        self.clear_duchess_replay();
         self.ironeye_weakness_marks.clear();
         self.ironeye_weakness_bursts.clear();
         self.recluse_outputs_clear_at = None;
@@ -787,6 +913,7 @@ impl ChargeState {
     }
 
     fn begin_map_refresh(&mut self) {
+        self.clear_duchess_replay();
         self.reset_revenant_presence_for_map_refresh();
         self.reset_recluse_for_map_refresh();
     }
@@ -819,6 +946,7 @@ impl ChargeState {
         if self.revenant_cleanup_generation != generation {
             self.revenant_cleanup_generation = generation;
             self.invalidate_revenant_passive_bindings();
+            self.clear_duchess_replay();
             self.reset_recluse_for_map_refresh();
         }
     }
@@ -881,7 +1009,12 @@ impl ChargeState {
             return;
         }
 
-        let current_buddy_handles = revenant_alive_buddy_handles(world_chr_man);
+        // B88: summons that are not the family (spirit ashes used as items) are never bound to a family slot; their
+        // handles are remembered while they are alive because the chr outlives its group while it disappears.
+        let (current_buddy_handles, foreign_present) = revenant_split_foreign_buddies(world_chr_man);
+        if crate::revenant_cleanup::log_enabled() {
+            revenant_buddy_diag(world_chr_man, active_effects, self.revenant_active_summon, self.revenant_pending_summon_bind);
+        }
         let buddy_npc_ids = revenant_buddy_param_npc_ids();
         self.revenant_buddy_count = current_buddy_handles.len();
         self.revenant_effect_mask = 0;
@@ -890,7 +1023,11 @@ impl ChargeState {
             if active_now {
                 self.revenant_effect_mask |= 1 << index;
             }
-            if active_now && !self.revenant_summon_effect_seen[index] {
+            if active_now && !self.revenant_summon_effect_seen[index] && foreign_present {
+                // natively this trigger only recalls the other summon; summon the member once it is gone
+                self.revenant_resummon_after_foreign = Some((index, 0.0, 0.0));
+                append_damage_log(&format!("[revenant] family {index} triggered while another summon is out: recall it, then summon"));
+            } else if active_now && !self.revenant_summon_effect_seen[index] {
                 self.revenant_active_summon = if let Some(previous) = self.revenant_active_summon {
                     if let Some(hp_ratio) = revenant_buddy_hp_ratio_by_slot(
                         world_chr_man,
@@ -914,6 +1051,26 @@ impl ChargeState {
                 };
             }
             self.revenant_summon_effect_seen[index] = active_now;
+        }
+
+        if let Some((index, clear_for, total)) = self.revenant_resummon_after_foreign {
+            let clear_for = if foreign_present { 0.0 } else { clear_for + delta };
+            let total = total + delta;
+            if clear_for >= REVENANT_RESUMMON_CLEAR_SECONDS {
+                self.revenant_resummon_after_foreign = None;
+                if let Some(player) = world_chr_man.main_player.as_mut() {
+                    let effect = REVENANT_SUMMON_EFFECTS[index];
+                    player.chr_ins.remove_speffect(effect);
+                    player.apply_speffect(effect, true);
+                    self.revenant_summon_effect_seen[index] = false;
+                    append_damage_log(&format!("[revenant] other summon gone: summon family {index}"));
+                }
+            } else if total >= REVENANT_RESUMMON_GIVE_UP_SECONDS {
+                self.revenant_resummon_after_foreign = None;
+                append_damage_log(&format!("[revenant] other summon still out after {total:.1} s: family {index} not summoned"));
+            } else {
+                self.revenant_resummon_after_foreign = Some((index, clear_for, total));
+            }
         }
 
         let mut active_index = self.revenant_active_summon;
@@ -1022,7 +1179,7 @@ impl ChargeState {
                 (self.revenant_summon_restore_timer[index] - delta).max(0.0);
             if active_index != Some(index) {
                 self.revenant_summon_hp[index] = (self.revenant_summon_hp[index]
-                    + REVENANT_FAMILY_REGEN_PER_SECOND * delta)
+                    + REVENANT_FAMILY_REGEN_PER_SECOND[index] * delta)
                     .clamp(0.0, 1.0);
             }
         }
@@ -1078,8 +1235,12 @@ impl ChargeState {
             }
             self.revenant_converted_souls.clear();
             self.update_revenant_debug_souls(world_chr_man, now);
-            self.submit_pending_revenant_debug_soul(world_chr_man, now);
-            self.try_queue_revenant_debug_kill(world_chr_man, now);
+            // B69 (co-op): the passive soul is a debug-spawned character that exists only here; as a client its
+            // attacks never reach the host's enemies, so no new soul is spawned there (the host keeps it).
+            if !coop_is_client() {
+                self.submit_pending_revenant_debug_soul(world_chr_man, now);
+                self.try_queue_revenant_debug_kill(world_chr_man, now);
+            }
             return;
         }
 
@@ -1390,7 +1551,16 @@ impl ChargeState {
         };
         self.undertaker_buff_duration = duration;
         self.undertaker_buff_end = Some(now + Duration::from_secs_f32(duration));
+        self.undertaker_buff_start = now;
+        self.undertaker_press_mark = crate::nightfarer_input::skill_press_edges();
+        self.undertaker_trance_charge = 0.0;
+        self.undertaker_tier2_applied = false;
         self.skill_layers = [1.0, 0.0];
+        if enhanced {
+            // build.md B80: NR skill text 412109 "consume the whole ultimate gauge" and the controls hint 144895
+            // (gauge full; or press heavy attack while holding the skill): the enhanced trance spends the gauge.
+            self.ultimate = 0.0;
+        }
         effect
     }
 
@@ -1457,12 +1627,39 @@ impl ChargeState {
         self.ultimate = (self.ultimate + delta / config.ultimate_cooldown).clamp(0.0, 1.0);
     }
 
+    /// Adds a hit / kill / critical ultimate gain; during a trance the full amount also feeds the tier count
+    /// (NR 0x498d40 adds what the hit would give, regardless of a full gauge).
+    fn gain_ultimate(&mut self, amount: f32) {
+        self.ultimate = (self.ultimate + amount).clamp(0.0, 1.0);
+        if self.undertaker_buff_end.is_some() {
+            self.undertaker_trance_charge += amount;
+        }
+    }
+
     fn apply_pending_undertaker_events(
         &mut self,
         player: &mut eldenring::cs::PlayerIns,
         config: &RoleConfig,
     ) {
+        // build.md B67: NR trance tier 2 (0x499330): once the trance's hits have given 45 of the 999.99 gauge
+        // (HeroParam.ultimateArtCharge), add 709051 (attack x1.1, VFX 503910) next to tier 1 709050. The core clears
+        // both with 709055 when the trance ends.
+        if config.role == Role::Undertaker
+            && undertaker_tier2_due(
+                self.undertaker_buff_end.is_some(),
+                self.undertaker_tier2_applied,
+                self.undertaker_trance_charge,
+            )
+        {
+            player.apply_speffect(SP_UNDERTAKER_TRANCE_TIER2, true);
+            self.undertaker_tier2_applied = true;
+            log_line(format!(
+                "[nightfarer] undertaker trance tier 2 (709051) after {:.3} of the gauge from hits",
+                self.undertaker_trance_charge
+            ));
+        }
         if config.role == Role::Undertaker && self.undertaker_auto_end_pending {
+            log_line("[nightfarer] undertaker trance buff auto end (880915)");
             clear_undertaker_skill_effects(player);
             player.apply_speffect(config.effect(SP_UNDERTAKER_SKILL_AUTO_END), true);
             self.undertaker_auto_end_pending = false;
@@ -1509,7 +1706,7 @@ impl ChargeState {
             return;
         }
         if hits > 0 && self.hit_gain_ready(now) {
-            self.ultimate = (self.ultimate + ULTIMATE_HIT_GAIN).clamp(0.0, 1.0);
+            self.gain_ultimate(ULTIMATE_HIT_GAIN);
             self.last_hit_gain = now;
         }
     }
@@ -1621,7 +1818,8 @@ impl ChargeState {
                     continue;
                 }
                 target.pos = screen_pos;
-                target.progress = (target.progress - SCHOLAR_SCAN_DECAY * delta).clamp(0.0, 1.0);
+                // build.md B80: NR relic 7036200 (always on) halves the decline of the progress.
+                target.progress = (target.progress - SCHOLAR_SCAN_DECAY * 0.5 * delta).clamp(0.0, 1.0);
             }
         }
         for handle in expired {
@@ -1651,6 +1849,15 @@ impl ChargeState {
         if self.wylder_skill_lock_active {
             self.wylder_hookshot_aim_target = target;
         }
+        // claw bullets spawned by the TAE are pointed at this enemy (nightfarer_slots.rs)
+        publish_hookshot_aim(self.wylder_hookshot_aim_target.and_then(|target| match target.kind {
+            WylderSkillLockTargetKind::Enemy(handle) => Some(handle),
+            _ => None,
+        }));
+        publish_fookshot_aim(self.wylder_hookshot_aim_target.and_then(|target| match target.kind {
+            WylderSkillLockTargetKind::Enemy(handle) => Some(FookShotTarget::Chr(handle)),
+            WylderSkillLockTargetKind::Map => Some(FookShotTarget::Point([target.world_pos.0, target.world_pos.1, target.world_pos.2])),
+        }));
     }
 
     fn update_wylder_hookshot_native_resolution(
@@ -1663,8 +1870,13 @@ impl ChargeState {
         if started {
             self.wylder_hookshot_target = None;
             clear_wylder_hookshot_player_outputs(world_chr_man);
+            hookshot_watch_begin(self.wylder_hookshot_aim_target.and_then(|target| match target.kind {
+                WylderSkillLockTargetKind::Enemy(handle) => Some(handle),
+                _ => None,
+            }));
         }
         if !active {
+            hookshot_watch_end(self.wylder_hookshot_native.is_resolved());
             self.wylder_hookshot_native.update(false, None);
             clear_wylder_hookshot_player_outputs(world_chr_man);
             return;
@@ -1675,10 +1887,15 @@ impl ChargeState {
 
         let enemy = active
             .then(|| wylder_hookshot_target_result(world_chr_man))
-            .flatten();
-        let emitted = self
-            .wylder_hookshot_native
-            .update(active, enemy.map(|(_, result)| result));
+            .flatten()
+            .or_else(|| hookshot_watch_fallback(world_chr_man));
+        let aimed_map = self
+            .wylder_hookshot_aim_target
+            .is_some_and(|target| target.kind == WylderSkillLockTargetKind::Map);
+        let result = enemy
+            .map(|(_, result)| result)
+            .or_else(|| aimed_map.then_some(WylderHookshotNativeResult::PullToMap));
+        let emitted = self.wylder_hookshot_native.update(active, result);
 
         if let Some((handle, _)) = enemy {
             self.wylder_hookshot_target = Some(handle);
@@ -1695,9 +1912,16 @@ impl ChargeState {
         let Some(player) = world_chr_man.main_player.as_mut() else {
             return;
         };
+        log_line(format!("[nightfarer] hookshot result {result:?} target {:?}", self.wylder_hookshot_target));
+        if result == WylderHookshotNativeResult::PullEnemy {
+            if let Some(handle) = self.wylder_hookshot_target {
+                begin_hookshot_pull(handle);
+            }
+        }
         let output = match result {
             WylderHookshotNativeResult::PullEnemy => SP_WYLDER_HOOKSHOT_PULL_ENEMY,
             WylderHookshotNativeResult::PullToEnemy => SP_WYLDER_HOOKSHOT_PULL_TO_ENEMY,
+            WylderHookshotNativeResult::PullToMap => SP_WYLDER_HOOKSHOT_PULL_TO_MAP,
         };
         player.apply_speffect(output, true);
     }
@@ -1712,6 +1936,7 @@ impl ChargeState {
         let active = wylder_active
             && active_effects.contains(&SP_WYLDER_HOOKSHOT_MOVEMENT_ACTIVE);
         if !active {
+            set_hookshot_steer(None);
             let was_active = self.wylder_hookshot_movement_stop.active;
             self.wylder_hookshot_movement_stop.reset();
             if let Some(player) = world_chr_man.main_player.as_mut() {
@@ -1736,6 +1961,7 @@ impl ChargeState {
                 )
             })
         else {
+            set_hookshot_steer(None);
             self.wylder_hookshot_movement_stop.reset();
             return;
         };
@@ -1764,6 +1990,22 @@ impl ChargeState {
             });
         let target_position = target.map(|(position, _)| position);
         let target_capsule = target.and_then(|(_, capsule)| capsule);
+        let player_physics = world_chr_man
+            .main_player
+            .as_ref()
+            .map(|player| player.chr_ins.modules.as_ref().physics.as_ref() as *const _ as usize);
+        // steer at the lock-on point for enemies (the stop detector keeps the physics position)
+        let steer_position = match self.wylder_hookshot_movement_stop.destination {
+            Some(WylderHookshotMovementDestination::Enemy(handle)) => world_chr_man
+                .chr_ins_by_handle(&handle)
+                .map(hookshot_lock_point)
+                .or(target_position),
+            _ => target_position,
+        };
+        set_hookshot_steer(match (player_physics, steer_position) {
+            (Some(physics), Some(position)) => Some(hookshot_steer_for(physics, position, target_capsule.is_some(), false)),
+            _ => None,
+        });
         if !self
             .wylder_hookshot_movement_stop
             .sample(
@@ -1814,7 +2056,6 @@ impl ChargeState {
         world_chr_man: &mut WorldChrMan,
         role: Role,
         now: Instant,
-        damage_events: &[DamageHookEvent],
     ) {
         let config = role_config(Role::Ironeye);
         if role != Role::Ironeye {
@@ -1827,7 +2068,7 @@ impl ChargeState {
             .retain(|burst| (now - burst.created_at).as_secs_f32() < IRONEYE_WEAKNESS_BURST_SECONDS);
         self.expire_ironeye_weakness_marks(world_chr_man, config, now);
         self.refresh_ironeye_weakness_marks(world_chr_man, config, now);
-        self.accumulate_ironeye_weakness_damage(world_chr_man, config, now, damage_events);
+        self.accumulate_ironeye_weakness_damage(world_chr_man, config, now);
     }
 
     fn refresh_ironeye_weakness_marks(
@@ -1861,7 +2102,13 @@ impl ChargeState {
             }
             let threshold_damage =
                 ((data.max_hp as f32) * IRONEYE_WEAKNESS_THRESHOLD_MAX_HP_RATE).ceil() as i32;
-            enemy.apply_speffect(config.effect(SP_IRONEYE_WEAKNESS_ACTIVE), true);
+            let (diag_id, diag_hp, hp) = (enemy.character_id, data.max_hp, data.hp);
+            apply_enemy_speffect(enemy, config.effect(SP_IRONEYE_WEAKNESS_ACTIVE));
+            if NF_DIAG_COUNT.fetch_add(1, Ordering::Relaxed) < 64 {
+                log_line(format!(
+                    "[nightfarer] ironeye mark set on c{diag_id:04}: max hp {diag_hp}, burst threshold {threshold_damage}"
+                ));
+            }
             self.ironeye_weakness_marks
                 .entry(handle)
                 .and_modify(|mark| {
@@ -1871,39 +2118,50 @@ impl ChargeState {
                 })
                 .or_insert(IroneyeWeaknessMark {
                     damage_module,
+                    last_hp: hp,
                     accumulated_damage: 0,
                     threshold_damage: threshold_damage.max(1),
-                    started_at: now,
                     expires_at: now + Duration::from_secs_f32(IRONEYE_WEAKNESS_DURATION),
                 });
         }
     }
 
+    /// Adds the HP each marked target lost since last frame. The damage hook's value field (`find_damage_candidate`)
+    /// read 6-18 per hit where the real hits were far larger (user test 2026-11-19), so the mark follows the target's
+    /// HP like the Duchess replay does; healing only moves the baseline.
     fn accumulate_ironeye_weakness_damage(
         &mut self,
         world_chr_man: &mut WorldChrMan,
         config: &RoleConfig,
         now: Instant,
-        events: &[DamageHookEvent],
     ) {
-        if events.is_empty() || self.ironeye_weakness_marks.is_empty() {
+        if self.ironeye_weakness_marks.is_empty() {
             return;
         }
 
         let mut broken = Vec::new();
-        for event in events.iter().copied() {
-            for (handle, mark) in self.ironeye_weakness_marks.iter_mut() {
-                if event.target_damage_module != mark.damage_module
-                    || event.created_at < mark.started_at
-                    || now >= mark.expires_at
-                {
-                    continue;
-                }
-                mark.accumulated_damage =
-                    mark.accumulated_damage.saturating_add(event.damage.max(0));
-                if mark.accumulated_damage >= mark.threshold_damage {
-                    broken.push(*handle);
-                }
+        for (handle, mark) in self.ironeye_weakness_marks.iter_mut() {
+            if now >= mark.expires_at {
+                continue;
+            }
+            let Some(enemy) = world_chr_man.chr_ins_by_handle(handle) else {
+                continue;
+            };
+            let hp = enemy.modules.as_ref().data.as_ref().hp;
+            let lost = mark.last_hp - hp;
+            mark.last_hp = hp;
+            if lost <= 0 {
+                continue;
+            }
+            mark.accumulated_damage = mark.accumulated_damage.saturating_add(lost);
+            if NF_DIAG_COUNT.fetch_add(1, Ordering::Relaxed) < 64 {
+                log_line(format!(
+                    "[nightfarer] ironeye mark damage +{lost} (hp {hp}) -> {}/{}",
+                    mark.accumulated_damage, mark.threshold_damage
+                ));
+            }
+            if mark.accumulated_damage >= mark.threshold_damage {
+                broken.push(*handle);
             }
         }
 
@@ -1923,6 +2181,7 @@ impl ChargeState {
         if self.ironeye_weakness_marks.remove(&handle).is_none() {
             return;
         }
+        log_line("[nightfarer] ironeye mark burst (880219 applied)");
         let burst_pos = world_chr_man.main_player.as_ref().and_then(|player| {
             world_chr_man
                 .chr_ins_by_handle(&handle)
@@ -1930,7 +2189,7 @@ impl ChargeState {
         });
         if let Some(enemy) = world_chr_man.chr_ins_by_handle_mut(&handle) {
             enemy.remove_speffect(config.effect(SP_IRONEYE_WEAKNESS_ACTIVE));
-            enemy.apply_speffect(config.effect(SP_IRONEYE_WEAKNESS_BREAK), true);
+            apply_enemy_speffect(enemy, config.effect(SP_IRONEYE_WEAKNESS_BREAK));
         }
         if let Some(pos) = burst_pos {
             if self.ironeye_weakness_bursts.len() >= IRONEYE_WEAKNESS_MAX_BURSTS {
@@ -1987,8 +2246,32 @@ impl ChargeState {
         self.refresh_recluse_blood_brands(world_chr_man);
         self.recluse_blood_debug.branded = self.recluse_blood_brands.len();
         self.recluse_blood_debug.hook_events = damage_events.len();
+        self.burst_recluse_blood_brands(world_chr_man, damage_events);
         self.queue_recluse_blood_damage_events(damage_events);
         self.apply_recluse_blood_song_rewards(world_chr_man, now);
+    }
+
+    /// NR's engine applies 706110 (VFX 503420 -> blood burst 462780, ported 208962780) to a Soulblood-branded enemy
+    /// each time it is hit (NR BehaviorParam 100706110/100907110 name it); ER has no such hook, so the DLL does it.
+    fn burst_recluse_blood_brands(&self, world_chr_man: &mut WorldChrMan, damage_events: &[DamageHookEvent]) {
+        if damage_events.is_empty() || self.recluse_blood_brands.is_empty() {
+            return;
+        }
+        let mut targets = Vec::new();
+        for event in damage_events {
+            if let Some((handle, _)) = self.recluse_blood_brands.iter().find(|(_, brand)| {
+                brand.damage_module == event.target_damage_module && matches!(brand.kind, RecluseBloodBrandKind::Normal)
+            }) {
+                if !targets.contains(handle) {
+                    targets.push(*handle);
+                }
+            }
+        }
+        for handle in targets {
+            if let Some(enemy) = world_chr_man.chr_ins_by_handle_mut(&handle) {
+                apply_enemy_speffect(enemy, SP_RECLUSE_BLOOD_SOUL_HIT_BURST);
+            }
+        }
     }
 
     fn queue_recluse_blood_damage_events(&mut self, damage_events: &[DamageHookEvent]) {
@@ -2161,7 +2444,14 @@ impl ChargeState {
             .retain(|handle, _| seen.contains(handle));
     }
 
-    fn update_duchess_replay_history(&mut self, world_chr_man: &WorldChrMan, role: Role) {
+    fn clear_duchess_replay(&mut self) {
+        self.duchess_pending.clear();
+        self.duchess_snapshots.clear();
+        if let Ok(mut history) = DUCHESS_REPLAY_HISTORY.lock() { history.clear(); }
+        if let Ok(mut ignores) = DUCHESS_REPLAY_IGNORES.lock() { ignores.clear(); }
+    }
+
+    fn update_duchess_replay_history(&mut self, world_chr_man: &WorldChrMan, role: Role, now: Instant) {
         if role != Role::Duchess {
             self.duchess_snapshots.clear();
             return;
@@ -2181,7 +2471,7 @@ impl ChargeState {
             if let Some(previous) = self.duchess_snapshots.get(&damage_module).copied() {
                 let payload = snapshot.payload_since(previous);
                 if payload.has_effect() {
-                    record_duchess_replay_event(damage_module, payload);
+                    record_duchess_replay_event(damage_module, payload, now);
                 }
             }
             self.duchess_snapshots.insert(damage_module, snapshot);
@@ -2202,6 +2492,7 @@ impl ChargeState {
         self.prune_scholar_damage_numbers(now);
         self.prune_scholar_native_damage_ignores(now);
         if role != Role::Scholar {
+            self.scholar_link_dotted.clear();
             self.scholar_sympathy_hp.clear();
             self.scholar_damage_numbers.clear();
             self.scholar_native_damage_ignores.clear();
@@ -2210,6 +2501,7 @@ impl ChargeState {
 
         let config = role_config(Role::Scholar);
         let links = collect_scholar_links(world_chr_man, config, active_effects);
+        self.apply_scholar_link_dot(world_chr_man, &links);
         if links.is_empty() {
             self.scholar_sympathy_hp.clear();
             return;
@@ -2218,6 +2510,28 @@ impl ChargeState {
         self.apply_scholar_sympathy_hp_losses(world_chr_man, &links, locked_on_enemy, now);
         self.apply_scholar_sympathy_heals(world_chr_man, &links, now);
         self.refresh_scholar_sympathy_hp(world_chr_man, &links);
+    }
+
+    /// build.md B80: NR relic 7036400 "keep damaging the enemies linked by the ultimate": NR's ultimate bullet 7410 gives
+    /// 7036401 (20 s, 15 HP/s) to the enemies carrying the link state 2222. The link here is the DLL's own
+    /// (SP_SCHOLAR_SYMPATHY_ENEMY), so each newly linked enemy gets 7036401 once (closure-plan-relics clears its
+    /// state condition).
+    fn apply_scholar_link_dot(&mut self, world_chr_man: &mut WorldChrMan, links: &[ScholarLink]) {
+        let enemies: Vec<FieldInsHandle> = links
+            .iter()
+            .filter(|link| matches!(link.kind, ScholarLinkKind::Enemy))
+            .map(|link| link.handle)
+            .collect();
+        self.scholar_link_dotted.retain(|handle| enemies.contains(handle));
+        for handle in enemies {
+            if self.scholar_link_dotted.contains(&handle) {
+                continue;
+            }
+            if let Some(enemy) = world_chr_man.chr_ins_by_handle_mut(&handle) {
+                apply_enemy_speffect(enemy, RELIC_SCHOLAR_LINK_DOT);
+                self.scholar_link_dotted.push(handle);
+            }
+        }
     }
 
     fn prune_scholar_damage_numbers(&mut self, now: Instant) {
@@ -2405,6 +2719,13 @@ impl ChargeState {
         if damage <= 0 {
             return;
         }
+        // B69 (co-op): enemies this machine does not own take the damage as carrier bullets (coop.rs).
+        if world_chr_man.chr_ins_by_handle(&handle).is_some_and(coop_chr_native) {
+            coop_queue_hp_damage(handle, damage);
+            self.add_scholar_speffect_damage_ignore(handle, now);
+            self.push_scholar_damage_number(world_chr_man, handle, damage, now);
+            return;
+        }
         if self.apply_scholar_speffect_damage(world_chr_man, handle, damage, now) {
             return;
         }
@@ -2516,12 +2837,27 @@ impl ChargeState {
             consume_event_effect(player, active_effects, config, SP_ULTIMATE_CHARGED_USED);
         let ultimate_uncharged_used =
             consume_event_effect(player, active_effects, config, SP_ULTIMATE_UNCHARGED_USED);
-        let undertaker_free_ultimate_trigger = config.role == Role::Undertaker
+        let mut undertaker_free_ultimate_trigger = config.role == Role::Undertaker
             && consume_effect(
                 player,
                 active_effects,
                 config.effect(SP_UNDERTAKER_ULTIMATE_FREE_TRIGGER),
             );
+        // build.md B68: an ally's ultimate broadcast (NR 7490 -> 709300) reached the local Undertaker.
+        if config.role == Role::Undertaker
+            && consume_effect(player, active_effects, SP_ULTIMATE_BROADCAST)
+        {
+            let since_own = self
+                .undertaker_last_own_ultimate
+                .map(|t| now.saturating_duration_since(t));
+            let opens = undertaker_broadcast_opens_window(since_own);
+            log_line(format!(
+                "[nightfarer] ultimate broadcast 709300 on the Undertaker: {} (own ultimate {} ago)",
+                if opens { "free-ultimate window 4 s" } else { "ignored, own broadcast" },
+                since_own.map_or("never".to_string(), |d| format!("{:.2} s", d.as_secs_f32()))
+            ));
+            undertaker_free_ultimate_trigger |= opens;
+        }
         let executor_ultimate_cancel = config.role == Role::Executor
             && consume_effect(
                 player,
@@ -2552,14 +2888,14 @@ impl ChargeState {
         }
         if ultimate_kill_gain && self.executor_transform_end.is_none() && self.kill_gain_ready(now)
         {
-            self.ultimate = (self.ultimate + ULTIMATE_BIG_GAIN).clamp(0.0, 1.0);
+            self.gain_ultimate(ULTIMATE_BIG_GAIN);
             self.last_kill_gain = now;
         }
         if ultimate_critical_gain
             && self.executor_transform_end.is_none()
             && self.critical_gain_ready(now)
         {
-            self.ultimate = (self.ultimate + ULTIMATE_BIG_GAIN).clamp(0.0, 1.0);
+            self.gain_ultimate(ULTIMATE_BIG_GAIN);
             self.last_critical_gain = now;
         }
         if executor_ultimate_cancel && self.executor_transform_end.is_some() {
@@ -2600,22 +2936,62 @@ impl ChargeState {
                 if skill_use_allowed {
                     let had_skill_charge = self.skill_ready_count(config) > 0;
                     spend_skill_charge(&mut self.skill_layers, config.skill_charges);
-                    if config.role == Role::Duchess && had_skill_charge {
+                    // Transplantation B57: Restage readiness is gated once, by the HKS (NF_ExecDejavu -> NF_SkillReady:
+                    // release builds need this gauge's 880001; test builds skip it, NF_TEST_IGNORE_READY). Dropping the
+                    // replay here as well made every test-build press inside the 12 s gauge (and the first 12 s after a
+                    // role switch) play the Restage clip with no replay and no phantom.
+                    if config.role == Role::Duchess {
+                        log_line(format!(
+                            "[nightfarer] duchess skill used: charge available {had_skill_charge} -> replay"
+                        ));
                         self.handle_duchess_skill(player, world_chr_man, now);
                     }
                 }
             }
             SkillKind::UndertakerBuff => {
-                if self.undertaker_buff_end.is_some() {
+                // build.md B58 (user test 2026-11-20: every trance but one ended at once as "skill held again", with no
+                // second press in the log): NR ends a running trance when the skill is pressed again. The HKS hold
+                // level (884002) is no longer trusted for that; the DLL ends its buff on a new ERNativeUI press edge
+                // made at least UNDERTAKER_REPRESS_GRACE after the start (the press that started it is absorbed), and
+                // the core follows the buff (NF_UtTick "DLL buff ended").
+                let edges = crate::nightfarer_input::skill_press_edges();
+                let mut repressed = false;
+                if self.undertaker_buff_end.is_some() && edges > self.undertaker_press_mark {
+                    if now.duration_since(self.undertaker_buff_start) >= UNDERTAKER_REPRESS_GRACE {
+                        repressed = true;
+                    }
+                    self.undertaker_press_mark = edges;
+                }
+                if self.undertaker_buff_end.is_some() && repressed {
+                    log_line(format!(
+                        "[nightfarer] undertaker trance buff ended by a new skill press after {:.2} s",
+                        now.duration_since(self.undertaker_buff_start).as_secs_f32()
+                    ));
+                    self.undertaker_buff_end = None;
+                    self.skill_layers = [0.0, 0.0];
+                    clear_undertaker_skill_effects(player);
+                } else if self.undertaker_buff_end.is_some() {
                     if skill_use_allowed || skill_cancel {
+                        log_line(format!(
+                            "[nightfarer] undertaker trance buff ended early (cancel 880914 {skill_cancel}, skill use {skill_use_allowed}, frame {})",
+                            crate::nightfarer_input::frame()
+                        ));
                         self.undertaker_buff_end = None;
                         self.skill_layers = [0.0, 0.0];
                         clear_undertaker_skill_effects(player);
                     }
-                } else if self.skill_layers[0] >= 1.0
-                    && (skill_enhanced_use_allowed || skill_use_allowed)
-                {
+                } else if skill_enhanced_use_allowed || skill_use_allowed {
+                    // Transplantation B57: the HKS core is the only readiness gate (NF_ExecTrance -> NF_SkillReady: release
+                    // builds need this gauge's 880001, test builds skip it). Every trance it starts is taken here, so the
+                    // buff row (8 / 15 s, the trance clock) and the HUD drain run for normal and enhanced trances alike
+                    // and the gauge recharges only after the end (NR). B56 left test-build trances with a part gauge
+                    // untimed and undrawn.
+                    let gauge = self.skill_layers[0];
                     let effect = self.begin_undertaker_skill(skill_enhanced_use_allowed, now);
+                    log_line(format!(
+                        "[nightfarer] undertaker trance buff start {effect} (gauge was {gauge:.2}, frame {})",
+                        crate::nightfarer_input::frame()
+                    ));
                     clear_undertaker_skill_effects(player);
                     player.apply_speffect(effect, true);
                 }
@@ -2623,6 +2999,9 @@ impl ChargeState {
         }
 
         if ultimate_charged_used {
+            if config.role == Role::Undertaker {
+                self.undertaker_last_own_ultimate = Some(now);
+            }
             if config.role == Role::Executor {
                 if self.executor_transform_end.is_none() {
                     self.executor_transform_end =
@@ -2636,7 +3015,7 @@ impl ChargeState {
             }
         }
         if ultimate_uncharged_used && config.discounted_ultimate {
-            self.ultimate = (self.ultimate - config.ultimate_full_cost).clamp(0.0, 1.0);
+            self.spend_discounted_ultimate(config, now);
         }
     }
 
@@ -2668,10 +3047,7 @@ impl ChargeState {
                 continue;
             }
             clear_scholar_enemy_outputs(enemy, config);
-            enemy.apply_speffect(
-                config.effect(SP_SCHOLAR_ENEMY_STAGE_BASE + stage as i32 - 1),
-                true,
-            );
+            apply_enemy_speffect(enemy, config.effect(SP_SCHOLAR_ENEMY_STAGE_BASE + stage as i32 - 1));
             self.scholar_enemy_effect_targets.push(handle);
         }
     }
@@ -2754,6 +3130,17 @@ impl ChargeState {
         clear_recluse_absorb_outputs(player, config);
         player.apply_speffect(config.effect(SP_RECLUSE_RESTORE_FP), true);
         player.apply_speffect(config.effect(element.absorb_effect_offset()), true);
+        // build.md B80: NR ExecElementalAbsorption_TerraMagicus applies 7032801 on an absorbed residue unless it is on
+        // already; 7032801 runs only with the relic state 2205 (passive 7032800) and casts Terra Magica (869050000).
+        if !chr_has_speffect(&player.chr_ins, RELIC_RECLUSE_TERRA_MAGICA) {
+            player.apply_speffect(RELIC_RECLUSE_TERRA_MAGICA, true);
+            // B81: NR's 7032802 waited for its absorption state 2263 (rows 706000-706003, not used by GA); the DLL casts
+            // it here, once per 30 s marker
+            if relic_passives(config.role).contains(&7032800) {
+                player.apply_speffect(RELIC_RECLUSE_TERRA_MAGICA_CAST, true);
+                log_line("[nightfarer] relic: recluse residue -> Terra Magica 7032802".to_string());
+            }
+        }
         if let Some(magic_index) = self.recluse_ready_magic {
             clear_recluse_magic_outputs(player, config);
             player.apply_speffect(
@@ -2787,20 +3174,23 @@ impl ChargeState {
                 continue;
             }
             let damage_module = damage_module_from_chr_ins(enemy);
-            let payload =
-                duchess_replay_payload_for(damage_module, now).scaled(DUCHESS_REPLAY_RATE);
-            if payload.has_effect() {
-                targets.push((enemy.field_ins_handle, damage_module, payload));
+            let events = duchess_replay_events_for(damage_module, duchess_replay_window_start(now), now);
+            if !events.is_empty() {
+                schedule_duchess_hits(&mut self.duchess_pending, enemy.field_ins_handle, &events, now);
+                targets.push(enemy.field_ins_handle);
             }
         }
 
-        for (handle, damage_module, payload) in targets {
-            self.apply_duchess_replay(world_chr_man, handle, damage_module, payload);
-        }
+        log_line(format!(
+            "[nightfarer] duchess replay: {} target(s) with damage in the last window (radius {:.0} m)",
+            targets.len(),
+            DUCHESS_REPLAY_RADIUS
+        ));
+        self.duchess_pending.sort_by_key(|hit| hit.due);
+        duchess_phantom_begin(&targets, now);
     }
 
     fn apply_duchess_replay(
-        &mut self,
         world_chr_man: &mut WorldChrMan,
         handle: FieldInsHandle,
         damage_module: usize,
@@ -2809,29 +3199,35 @@ impl ChargeState {
         if !payload.has_effect() {
             return;
         }
-        if set_duchess_replay_speffect(payload) {
-            if let Some(enemy) = world_chr_man.chr_ins_by_handle_mut(&handle) {
-                add_duchess_replay_ignore(damage_module, payload);
-                enemy.apply_speffect(SP_DUCHESS_REPLAY_DAMAGE, true);
-                apply_duchess_replay_posture_damage(enemy, payload);
-            }
+        // B69 (co-op): an enemy this machine does not own gets the HP part as carrier bullets; status build-up and
+        // posture damage have no native carrier yet and are skipped there.
+        let Some(enemy) = world_chr_man.chr_ins_by_handle_mut(&handle) else { return };
+        if damage_module_from_chr_ins(enemy) != damage_module || enemy.modules.data.hp <= 0 {
             return;
         }
-
-        if let Some(enemy) = world_chr_man.chr_ins_by_handle_mut(&handle) {
+        if coop_chr_native(enemy) {
             if payload.hp_damage > 0 {
-                apply_chr_hp_delta(enemy, -payload.hp_damage);
+                coop_queue_hp_damage(handle, payload.hp_damage);
+                add_duchess_replay_ignore(damage_module, DuchessReplayPayload {
+                    hp_damage: payload.hp_damage, ..Default::default()
+                });
             }
-            add_duchess_replay_ignore(
-                damage_module,
-                DuchessReplayPayload {
-                    hp_damage: payload.hp_damage,
-                    status: [0; 7],
-                    super_armor_damage: payload.super_armor_damage,
-                },
-            );
-            apply_duchess_replay_posture_damage(enemy, payload);
+            coop_native_log(format!(
+                "[coop] Duchess restage on a remote enemy: HP {} as carriers, status/posture skipped",
+                payload.hp_damage
+            ));
+            return;
         }
+        if set_duchess_replay_speffect(payload) {
+            add_duchess_replay_ignore(damage_module, payload);
+            enemy.apply_speffect(SP_DUCHESS_REPLAY_DAMAGE, true);
+        } else {
+            let hp_damage = -apply_chr_hp_delta(enemy, -payload.hp_damage);
+            add_duchess_replay_ignore(damage_module, DuchessReplayPayload {
+                hp_damage, status: [0; 7], super_armor_damage: payload.super_armor_damage,
+            });
+        }
+        apply_duchess_replay_posture_damage(enemy, payload);
     }
 
     fn clear_recluse_magic(&mut self, player: &mut eldenring::cs::PlayerIns, config: &RoleConfig) {
@@ -2905,6 +3301,16 @@ impl ChargeState {
         (now - self.last_hit_gain).as_secs_f32() >= ULTIMATE_HIT_GAIN_INTERVAL
     }
 
+    /// build.md B88: spend the uncharged/air cost once per marker window (the TAE re-applies the marker every frame of
+    /// its 0.1 s window, which used to drain the gauge in a few frames).
+    fn spend_discounted_ultimate(&mut self, config: &RoleConfig, now: Instant) {
+        if (now - self.last_ultimate_discount).as_secs_f32() < ULTIMATE_DISCOUNT_INTERVAL {
+            return;
+        }
+        self.last_ultimate_discount = now;
+        self.ultimate = (self.ultimate - config.ultimate_full_cost).clamp(0.0, 1.0);
+    }
+
     fn kill_gain_ready(&self, now: Instant) -> bool {
         (now - self.last_kill_gain).as_secs_f32() >= ULTIMATE_KILL_GAIN_INTERVAL
     }
@@ -2931,6 +3337,16 @@ impl ChargeState {
             shared_effect(SP_ULTIMATE_READY),
             self.ultimate_ready(config),
         );
+        // build.md B68: free-ultimate window marker for the HKS core (applied/removed on change only).
+        let free_window =
+            config.role == Role::Undertaker && self.undertaker_free_ultimate_end.is_some();
+        if free_window != chr_has_speffect(&player.chr_ins, SP_UNDERTAKER_FREE_ULT_WINDOW) {
+            set_effect(player, SP_UNDERTAKER_FREE_ULT_WINDOW, free_window);
+        }
+        // build.md B80: relic passives stay on for the hero's whole session (applied on change only).
+        for &effect in relic_passives(config.role) {
+            set_effect(player, effect, true);
+        }
     }
 
     fn snapshot(
@@ -2939,6 +3355,7 @@ impl ChargeState {
         config: &RoleConfig,
         action_pressed: bool,
         now: Instant,
+        hud_visible: bool,
     ) -> HudSnapshot {
         let skill_ready_count = self.skill_ready_count(config);
         let skill_top_down =
@@ -3072,6 +3489,11 @@ impl ChargeState {
             recluse_ready_magic: (config.role == Role::Recluse)
                 .then_some(self.recluse_ready_magic)
                 .flatten(),
+            recluse_nearby_marks: if hud_visible && config.role == Role::Recluse {
+                recluse_nearby_marks(world_chr_man, self.recluse_lock_damage_module)
+            } else {
+                [None; RECLUSE_MARK_MAX_TARGETS]
+            },
             recluse_lock_element: (config.role == Role::Recluse)
                 .then_some(self.recluse_lock_element)
                 .flatten(),
@@ -3178,8 +3600,35 @@ fn wylder_skill_lock_target(world_chr_man: &WorldChrMan) -> Option<WylderSkillLo
     let Some(player) = world_chr_man.main_player.as_ref() else {
         return None;
     };
-    wylder_skill_lock_enemy_target_pos(world_chr_man, player)
+    // NR port: while the player is locked on, the camera cannot be swung onto the target, so the
+    // locked enemy is the hookshot target (Transplantation feat-nr-nightfarers-to-er, 2026-11-17).
+    wylder_skill_lock_locked_target(world_chr_man, player)
+        .or_else(|| wylder_skill_lock_enemy_target_pos(world_chr_man, player))
         .or_else(|| wylder_skill_lock_wall_target_pos(player))
+}
+
+fn wylder_skill_lock_locked_target(
+    world_chr_man: &WorldChrMan,
+    player: &PlayerIns,
+) -> Option<WylderSkillLockTarget> {
+    let handle = player.locked_on_enemy;
+    if handle.is_empty() {
+        return None;
+    }
+    let chr = world_chr_man.chr_ins_by_handle(&handle)?;
+    let player_pos = player.chr_ins.modules.as_ref().physics.as_ref().position;
+    let target_pos = scholar_chr_physics_position(chr);
+    let distance = distance_havok(player_pos, target_pos);
+    if distance > WYLDER_SKILL_LOCK_MAX_DISTANCE {
+        return None;
+    }
+    let screen_pos = hookshot_target_screen_pos(chr)?;
+    Some(WylderSkillLockTarget {
+        kind: WylderSkillLockTargetKind::Enemy(handle),
+        screen_pos,
+        world_pos: target_pos,
+        distance,
+    })
 }
 
 fn sync_precision_calibration_outputs(
@@ -3193,12 +3642,12 @@ fn sync_precision_calibration_outputs(
     };
 
     if !calibration_active {
-        player
-            .chr_ins
-            .remove_speffect(SP_PRECISION_CALIBRATION_NO_TARGET);
-        player
-            .chr_ins
-            .remove_speffect(SP_PRECISION_CALIBRATION_TARGET);
+        // build.md B72: only remove what is there (this runs every frame)
+        for sp in [SP_PRECISION_CALIBRATION_NO_TARGET, SP_PRECISION_CALIBRATION_TARGET] {
+            if active_effects.contains(&sp) {
+                player.chr_ins.remove_speffect(sp);
+            }
+        }
         return;
     }
 
@@ -3250,7 +3699,7 @@ fn wylder_skill_lock_enemy_target_pos(
         if target_distance > WYLDER_SKILL_LOCK_MAX_DISTANCE {
             continue;
         }
-        let Some(screen_pos) = scholar_target_screen_pos(chr) else {
+        let Some(screen_pos) = hookshot_target_screen_pos(chr) else {
             continue;
         };
         if !wylder_skill_lock_screen_pos_in_reticle(screen_pos) {
@@ -3815,7 +4264,7 @@ fn hide_revenant_native_summon_hud_if_revenant() {
         return;
     }
 
-    let revenant_buddy_handles = revenant_alive_buddy_handles(world_chr_man);
+    let revenant_buddy_handles = revenant_split_foreign_buddies(world_chr_man).0;
     suppress_revenant_buddy_floating_gauges(world_chr_man);
     hide_revenant_native_summon_hud(&revenant_buddy_handles);
 }
@@ -3918,9 +4367,9 @@ fn revenant_friend_tag_should_hide(
     _is_debug_summon: bool,
     handles: &[FieldInsHandle],
 ) -> bool {
+    // B69 (co-op): in a session other players' tags share these flags, so only the Revenant's own summons are hidden.
     handles.iter().any(|known| *known == handle)
-        || role_name_color == 1
-        || is_down_scaled
+        || (!coop_in_session() && (role_name_color == 1 || is_down_scaled))
 }
 
 fn hide_revenant_summon_msg(message: &mut eldenring::cs::SummonMsgData) {
@@ -4484,6 +4933,7 @@ fn clear_wylder_hookshot_player_outputs(world_chr_man: &mut WorldChrMan) {
     for output in [
         SP_WYLDER_HOOKSHOT_PULL_ENEMY,
         SP_WYLDER_HOOKSHOT_PULL_TO_ENEMY,
+        SP_WYLDER_HOOKSHOT_PULL_TO_MAP,
     ] {
         player.chr_ins.remove_speffect(output);
     }
@@ -4675,6 +5125,15 @@ fn apply_hp_delta_by_handle(
             return apply_chr_hp_delta(&mut player.chr_ins, delta);
         }
     }
+    // B69 (co-op): a character this machine does not own keeps its HP on the owner's machine. Damage goes as carrier
+    // bullets (coop.rs); healing another player or a remote ally has no native carrier yet and is dropped.
+    if world_chr_man.chr_ins_by_handle(&handle).is_some_and(coop_chr_native) {
+        if delta < 0 {
+            coop_queue_hp_damage(handle, -delta);
+            return delta;
+        }
+        return 0;
+    }
     world_chr_man
         .chr_ins_by_handle_mut(&handle)
         .map(|chr| apply_chr_hp_delta(chr, delta))
@@ -4683,6 +5142,15 @@ fn apply_hp_delta_by_handle(
                 .map(|chr| apply_chr_hp_delta(chr, delta))
         })
         .unwrap_or(0)
+}
+
+/// B69 (co-op): a SpEffect the hero logic puts on an enemy; through a carrier bullet (coop.rs) when this machine does not
+/// own the enemy and the SpEffect has one, directly otherwise.
+fn apply_enemy_speffect(enemy: &mut ChrIns, sp_effect: i32) {
+    if coop_chr_native(enemy) && coop_queue_speffect(enemy.field_ins_handle, sp_effect) {
+        return;
+    }
+    enemy.apply_speffect(sp_effect, true);
 }
 
 fn apply_chr_hp_delta(chr: &mut ChrIns, delta: i32) -> i32 {
@@ -4799,6 +5267,81 @@ fn consume_effect(
     }
 }
 
+/// build.md B88: Guardian landing hold. Drains the gauge while DragoonJumpLandLoop plays; returns true (hold reads
+/// as released) once the gauge is empty during the landing, so the full hold spends 100 % in total.
+fn guardian_hold_step(role: Role, anim: i32, ultimate: &mut f32, delta: f32) -> bool {
+    if role != Role::Guardian || !(anim == GUARDIAN_LAND_ANIM || anim == GUARDIAN_LAND_LOOP_ANIM) {
+        return false;
+    }
+    if anim == GUARDIAN_LAND_LOOP_ANIM {
+        *ultimate = (*ultimate - delta * GUARDIAN_HOLD_DRAIN_PER_SECOND).max(0.0);
+    }
+    *ultimate <= 0.0
+}
+
+/// build.md B88 diagnostics (log=1): Raider ultimate 640000 start, stele spawns, then once a second for 25 s the player
+/// position and every NR stele row on the player (889140000-889149999, Terra Magica 1413000). The aura is the bullet's:
+/// relic aura 889040011 creates the pulse 889040012 every 1 s (ER Terra Magica pattern), the pulse gives 889140008.
+/// A probe (ae2fbf93) applied 889140008 directly: it stuck, so the row was fine; the aura never existed because
+/// 889040010's launchConditionType 5 never launched it (regulation now 0).
+static RAIDER_STELE_DIAG: Mutex<(u32, i32, Option<Instant>, Option<Instant>, Option<Instant>)> =
+    Mutex::new((0, 0, None, None, None));
+const RAIDER_ULTIMATE_ANIM: i32 = 640000;
+static RAIDER_STELE_MARKERS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+fn raider_stele_rows(player: &eldenring::cs::PlayerIns) -> String {
+    let rows: Vec<String> = player
+        .chr_ins
+        .special_effect
+        .entries()
+        .map(|e| e.param_id)
+        .filter(|id| (889140000..889150000).contains(id) || *id == 1413000)
+        .map(|id| id.to_string())
+        .collect();
+    if rows.is_empty() { "none".into() } else { rows.join(",") }
+}
+
+fn raider_stele_diag(player: &mut eldenring::cs::PlayerIns, anim: i32, now: Instant) {
+    let Ok(mut d) = RAIDER_STELE_DIAG.try_lock() else { return };
+    let pos = player.chr_ins.modules.physics.position;
+    if anim == RAIDER_ULTIMATE_ANIM && d.1 != RAIDER_ULTIMATE_ANIM {
+        log_line(format!("[nightfarer] raider stele: ultimate 640000 start at ({:.2}, {:.2}, {:.2})", pos.0, pos.1, pos.2));
+        d.2 = Some(now + Duration::from_secs(25));
+    }
+    d.1 = anim;
+    let spawns = RAIDER_STELE_SPAWNS.load(Ordering::Relaxed);
+    if spawns != d.0 {
+        d.0 = spawns;
+        log_line(format!("[nightfarer] raider stele: asset 302000 spawned (#{spawns}), player ({:.2}, {:.2}, {:.2}) anim {anim} | rows {}", pos.0, pos.1, pos.2, raider_stele_rows(player)));
+        d.2 = Some(now + Duration::from_secs(25));
+    }
+    // build.md B88: per-frame first sight of the chain markers 889149007-889149012 (bullet 889040007-012 created; the
+    // shooter marker lives only as long as its bullet, so 1 s samples miss the short ones)
+    if d.2.is_some() {
+        let start = d.4.get_or_insert(now);
+        for i in 7..=12 {
+            let bit = 1u32 << i;
+            if RAIDER_STELE_MARKERS_SEEN.load(Ordering::Relaxed) & bit == 0 && chr_has_speffect(&player.chr_ins, 889149000 + i) {
+                RAIDER_STELE_MARKERS_SEEN.fetch_or(bit, Ordering::Relaxed);
+                log_line(format!("[nightfarer] raider stele chain: bullet 8890400{i:02} created (+{:.2} s)", (now - *start).as_secs_f32()));
+            }
+        }
+    }
+    let Some(until) = d.2 else { return };
+    if now >= until {
+        d.2 = None;
+        d.4 = None;
+        RAIDER_STELE_MARKERS_SEEN.store(0, Ordering::Relaxed);
+        log_line("[nightfarer] raider stele: diagnostics window end");
+        return;
+    }
+    if d.3.is_some_and(|last| (now - last).as_secs_f32() < 1.0) {
+        return;
+    }
+    d.3 = Some(now);
+    log_line(format!("[nightfarer] raider stele: player ({:.2}, {:.2}, {:.2}) anim {anim} | rows {}", pos.0, pos.1, pos.2, raider_stele_rows(player)));
+}
+
 fn consume_event_effect(
     player: &mut eldenring::cs::PlayerIns,
     active_effects: &[i32],
@@ -4820,10 +5363,13 @@ fn legacy_event_effect_id(config: &RoleConfig, offset: i32) -> Option<i32> {
     (legacy != shared_effect(offset) && !reserved).then_some(legacy)
 }
 
+/// build.md B72: apply/remove only on a change. Called every frame for the ready markers; the engine's apply on an
+/// effect already present (and remove of one that is absent) still runs its SpEffect update path.
 fn set_effect(player: &mut eldenring::cs::PlayerIns, sp_effect: i32, active: bool) {
-    if active {
+    let has = chr_has_speffect(&player.chr_ins, sp_effect);
+    if active && !has {
         player.apply_speffect(sp_effect, true);
-    } else {
+    } else if !active && has {
         player.chr_ins.remove_speffect(sp_effect);
     }
 }
@@ -4876,6 +5422,7 @@ fn clear_undertaker_skill_effects(player: &mut PlayerIns) {
 }
 
 fn remove_role_outputs(player: &mut eldenring::cs::PlayerIns, config: &RoleConfig) {
+    remove_relic_outputs(player, config.role);
     for offset in [
         SP_SKILL_READY_1,
         SP_SKILL_READY_2,
@@ -4895,6 +5442,7 @@ fn remove_role_outputs(player: &mut eldenring::cs::PlayerIns, config: &RoleConfi
         remove_revenant_summon_active_effects_from_player(player);
     } else if config.role == Role::Undertaker {
         clear_undertaker_skill_effects(player);
+        player.chr_ins.remove_speffect(SP_UNDERTAKER_FREE_ULT_WINDOW);
     }
 }
 
@@ -4949,6 +5497,90 @@ fn remove_all_role_outputs(player: &mut eldenring::cs::PlayerIns) {
 #[cfg(test)]
 mod undertaker_skill_buff_tests {
     use super::*;
+
+    #[test]
+    fn b70_new_role_starts_with_skill_ready_and_a_returning_role_keeps_its_meters() {
+        let now = Instant::now();
+        let mut state = ChargeState::new(now);
+        state.start_role_meters(Role::Wylder);
+        assert_eq!(state.skill_layers, [1.0, 1.0]);
+        assert_eq!(state.ultimate, 0.0);
+        // death/reload: the marker disappears and comes back
+        state.skill_layers = [0.4, 0.0];
+        state.ultimate = 0.7;
+        state.saved_meters = Some((Role::Wylder, state.skill_layers, state.ultimate));
+        state.reset_for_role(None);
+        state.reset_for_role(Some(Role::Wylder));
+        state.start_role_meters(Role::Wylder);
+        assert_eq!(state.skill_layers, [0.4, 0.0]);
+        assert_eq!(state.ultimate, 0.7);
+        // another hero
+        state.start_role_meters(Role::Guardian);
+        assert_eq!(state.skill_layers, [1.0, 1.0]);
+        assert_eq!(state.ultimate, 0.0);
+    }
+
+    #[test]
+    fn b88_uncharged_marker_window_spends_once() {
+        let now = Instant::now();
+        let mut state = ChargeState::new(now);
+        let config = role_config(Role::Wylder);
+        state.ultimate = 1.0;
+        // the 0.1 s TAE window re-applies the marker on six consecutive frames
+        for frame in 0..6 {
+            state.spend_discounted_ultimate(config, now + Duration::from_millis(frame * 16));
+        }
+        assert!((state.ultimate - 0.3).abs() < 1e-5, "{}", state.ultimate);
+        // Guardian's ground and air ultimates carry only the 70 % marker
+        let mut guardian = ChargeState::new(now);
+        guardian.ultimate = 1.0;
+        guardian.spend_discounted_ultimate(role_config(Role::Guardian), now);
+        assert!(role_config(Role::Guardian).discounted_ultimate);
+        assert!((guardian.ultimate - 0.3).abs() < 1e-5, "{}", guardian.ultimate);
+        // Guardian hold: 0.3 left after the jump drains in the landing loop, then the hold reads as released
+        let mut gauge = 0.3;
+        assert!(!guardian_hold_step(Role::Guardian, GUARDIAN_LAND_ANIM, &mut gauge, 1.0));
+        assert!(!guardian_hold_step(Role::Guardian, GUARDIAN_LAND_LOOP_ANIM, &mut gauge, 1.0));
+        assert!(guardian_hold_step(Role::Guardian, GUARDIAN_LAND_LOOP_ANIM, &mut gauge, 2.5));
+        assert_eq!(gauge, 0.0);
+        assert!(!guardian_hold_step(Role::Guardian, 0, &mut gauge, 1.0));
+        assert!(!guardian_hold_step(Role::Wylder, GUARDIAN_LAND_LOOP_ANIM, &mut gauge, 1.0));
+        // the next uncharged use (a later animation) spends again
+        state.ultimate = 1.0;
+        state.spend_discounted_ultimate(config, now + Duration::from_secs(3));
+        assert!((state.ultimate - 0.3).abs() < 1e-5, "{}", state.ultimate);
+    }
+
+    #[test]
+    fn b68_broadcast_opens_the_window_unless_it_follows_the_own_ultimate() {
+        assert!(undertaker_broadcast_opens_window(None));
+        assert!(!undertaker_broadcast_opens_window(Some(Duration::from_millis(1500))));
+        assert!(undertaker_broadcast_opens_window(Some(Duration::from_secs(3))));
+        assert_eq!(SP_ULTIMATE_BROADCAST, 709300);
+        assert_eq!(SP_UNDERTAKER_FREE_ULT_WINDOW, 880917);
+    }
+
+    #[test]
+    fn b67_trance_tier2_needs_45_of_nr_1000_from_hits_and_fires_once() {
+        // six ordinary hits (0.008 each) pass 0.045, five do not; one kill (0.05) alone passes
+        assert!(!undertaker_tier2_due(true, false, 5.0 * ULTIMATE_HIT_GAIN));
+        assert!(undertaker_tier2_due(true, false, 6.0 * ULTIMATE_HIT_GAIN));
+        assert!(undertaker_tier2_due(true, false, ULTIMATE_BIG_GAIN));
+        assert!(!undertaker_tier2_due(true, true, 1.0));
+        assert!(!undertaker_tier2_due(false, false, 1.0));
+        let now = Instant::now();
+        let mut state = ChargeState::new(now);
+        state.undertaker_trance_charge = 0.5;
+        state.undertaker_tier2_applied = true;
+        state.begin_undertaker_skill(false, now);
+        assert_eq!(state.undertaker_trance_charge, 0.0);
+        assert!(!state.undertaker_tier2_applied);
+        state.gain_ultimate(ULTIMATE_HIT_GAIN);
+        assert_eq!(state.undertaker_trance_charge, ULTIMATE_HIT_GAIN);
+        state.ultimate = 1.0;
+        state.gain_ultimate(ULTIMATE_BIG_GAIN); // a full gauge still counts the hit's amount (NR)
+        assert!(state.undertaker_trance_charge > ULTIMATE_BIG_GAIN);
+    }
 
     #[test]
     fn buff_and_dodge_outputs_are_not_consumed_as_ultimate_aliases() {
@@ -5417,3 +6049,75 @@ mod wylder_hookshot_movement_stop_tests {
     }
 }
 
+/// Diagnostics budget for the Transplantation nightfarer port (B46).
+static NF_DIAG_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// build.md B88 diagnostics (log=1): a spirit ash summoned with an item, then a family summon: the first press removes
+/// the ash without the family, later presses do nothing. Logs the native summon manager and the buddy groups whenever
+/// they or the family trigger/present markers change.
+static REVENANT_BUDDY_DIAG: Mutex<String> = Mutex::new(String::new());
+fn revenant_buddy_diag(
+    world_chr_man: &WorldChrMan,
+    active_effects: &[i32],
+    active: Option<usize>,
+    pending: Option<usize>,
+) {
+    let m = &world_chr_man.summon_buddy_manager;
+    let groups: Vec<String> = m
+        .groups
+        .iter()
+        .flat_map(|entry| entry.second.iter())
+        .map(|g| {
+            let chr = unsafe { g.chr_ins.as_ref() };
+            format!("{}{}", g.buddy_param_id, if g.disappear_requested { "(out)" } else { "" })
+                + if chr.field_ins_handle.is_empty() { "/no-chr" } else { "" }
+        })
+        .collect();
+    let markers: Vec<i32> = active_effects
+        .iter()
+        .copied()
+        .filter(|id| REVENANT_SUMMON_EFFECTS.contains(id) || REVENANT_SUMMON_ACTIVE_EFFECTS.contains(id))
+        .collect();
+    let line = format!(
+        "req sp {} active sp {} out {} goods req {} active {} alive {} | groups {:?} | markers {:?} | dll active {:?} pending {:?}",
+        m.request_summon_speffect_id,
+        m.active_summon_speffect_id,
+        m.disappear_requested,
+        m.requested_summon_goods_id,
+        m.active_summon_goods_id,
+        m.player_has_alive_summon,
+        groups,
+        markers,
+        active,
+        pending,
+    );
+    let Ok(mut last) = REVENANT_BUDDY_DIAG.try_lock() else { return };
+    if *last != line {
+        log_line(format!("[revenant] buddy: {line} (item cooldown {:.2})", m.item_use_cooldown_timer));
+        *last = line;
+    }
+}
+
+const REVENANT_RESUMMON_CLEAR_SECONDS: f32 = 0.3;
+const REVENANT_RESUMMON_GIVE_UP_SECONDS: f32 = 6.0;
+static REVENANT_FOREIGN_HANDLES: Mutex<Vec<FieldInsHandle>> = Mutex::new(Vec::new());
+
+/// Alive summon handles that may be family members, and whether another summon (not a family BuddyParam) is out.
+fn revenant_split_foreign_buddies(world_chr_man: &WorldChrMan) -> (Vec<FieldInsHandle>, bool) {
+    let alive = revenant_alive_buddy_handles(world_chr_man);
+    let mut group_foreign = false;
+    let Ok(mut foreign) = REVENANT_FOREIGN_HANDLES.lock() else { return (alive, false) };
+    for group in world_chr_man.summon_buddy_manager.groups.iter().flat_map(|entry| entry.second.iter()) {
+        if REVENANT_BUDDY_PARAM_IDS.iter().any(|id| *id as i32 == group.buddy_param_id) {
+            continue;
+        }
+        group_foreign = true;
+        let chr = unsafe { group.chr_ins.as_ref() };
+        if !chr.field_ins_handle.is_empty() && !foreign.contains(&chr.field_ins_handle) {
+            foreign.push(chr.field_ins_handle);
+        }
+    }
+    foreign.retain(|h| alive.contains(h));
+    let family: Vec<FieldInsHandle> = alive.into_iter().filter(|h| !foreign.contains(h)).collect();
+    (family, group_foreign || !foreign.is_empty())
+}

@@ -154,11 +154,10 @@ fn draw_recluse_skill_ui(
         }
     }
 
-    if let Some(element) = snapshot.recluse_lock_element {
-        let Some(pos) = snapshot.recluse_lock_pos else {
-            return;
-        };
-        if let Some(texture_id) = icons.atlas {
+    let locked = snapshot.recluse_lock_element.zip(snapshot.recluse_lock_pos)
+        .filter(|(_, pos)| scholar_screen_pos_on_view(*pos));
+    if let Some(texture_id) = icons.atlas {
+        for (element, pos) in snapshot.recluse_nearby_marks.iter().flatten().copied().chain(locked) {
             let region = TextureRegion::atlas_slot(
                 texture_id,
                 RECLUSE_LOCK_ATLAS_FIRST_SLOT + element.icon_index(),
@@ -172,9 +171,9 @@ fn draw_recluse_skill_ui(
                 ImColor32::from_rgba(255, 255, 255, 245),
             );
         }
-        if RECLUSE_LOCK_DEBUG_POINTS {
-            draw_recluse_lock_debug_points(ui, snapshot.recluse_lock_debug_points);
-        }
+    }
+    if RECLUSE_LOCK_DEBUG_POINTS && locked.is_some() {
+        draw_recluse_lock_debug_points(ui, snapshot.recluse_lock_debug_points);
     }
 }
 
@@ -321,8 +320,12 @@ fn draw_recluse_blood_debug(debug: RecluseBloodDebug, scale: f32) {
     );
 }
 
+/// build.md B59 (user 2026-11-20: "the enhanced trance shows a test HUD at the top left; turn it off"): the probe line
+/// stays available for debugging; the same values go to the log ("undertaker trance: ... auto-dodge ...").
+const UNDERTAKER_DODGE_PROBE_OVERLAY: bool = false;
+
 fn draw_undertaker_auto_dodge_probe(enhanced_active: bool, scale: f32) {
-    if !enhanced_active {
+    if !UNDERTAKER_DODGE_PROBE_OVERLAY || !enhanced_active {
         return;
     }
     let (available, armed, sensor, contacts, pulses) = undertaker_auto_dodge_probe();
@@ -486,6 +489,9 @@ fn draw_revenant_skill_move_summon_ui(
     snapshot: &HudSnapshot,
     icons: &RevenantIconSet,
     scale: f32,
+    // Summon stance (880554): per-row summon key prompts. Outside the stance the panel is up only
+    // because a family member is out (NR MainGauge: icon, name, HP, no per-row keys).
+    stance: bool,
 ) {
     let draw = ui.get_foreground_draw_list();
     let ui_scale = scale * 1.2;
@@ -496,8 +502,10 @@ fn draw_revenant_skill_move_summon_ui(
     let bar_w = 162.0 * ui_scale;
     let bar_h = 8.5 * ui_scale;
     let base_x = snap_px(48.0 * scale);
+    // 2026-11-20 user test: the third row overlapped ER's weapon-skill name banner (left middle),
+    // so the panel sits 32 UI units higher than before (was 112).
     let base_y = snap_px(
-        (viewport[1] * 0.58 - 112.0 * ui_scale).clamp(132.0 * scale, viewport[1] - 310.0 * scale),
+        (viewport[1] * 0.58 - 144.0 * ui_scale).clamp(132.0 * scale, viewport[1] - 310.0 * scale),
     );
 
     for index in 0..REVENANT_SUMMON_COUNT {
@@ -553,38 +561,64 @@ fn draw_revenant_skill_move_summon_ui(
             snap_px(base_x + 70.0 * ui_scale),
             snap_px(y + 17.0 * ui_scale),
         ];
-        let key_max = [key_min[0] + key_size, key_min[1] + key_size];
-        if let Some(texture_id) = icons.controller_buttons {
-            let (uv_min, uv_max) = REVENANT_SUMMON_PAD_BUTTON_UVS[index];
-            draw.add_image(texture_id, key_min, key_max)
-                .uv_min(uv_min)
-                .uv_max(uv_max)
-                .col(ImColor32::from_rgba(255, 255, 255, if summon.active { 245 } else { 185 }))
+        // B88: prompt of the device in use (input_device.rs): Xbox or PlayStation glyphs, or the game's own
+        // keyboard/mouse binding of attack / strong attack / guard (key config actions 17/18/19).
+        let device = crate::input_device::current();
+        let pad_uvs = match device {
+            crate::input_device::HudDevice::Xbox => Some(REVENANT_SUMMON_PAD_BUTTON_UVS[index]),
+            crate::input_device::HudDevice::PlayStation => Some(REVENANT_SUMMON_PS_BUTTON_UVS[index]),
+            crate::input_device::HudDevice::KeyboardMouse => None,
+        };
+        let key_label = crate::key_conflict::read_game_key_config()
+            .and_then(|c| crate::input_device::keyboard_label(&c[REVENANT_SUMMON_KEY_ACTIONS[index]]))
+            .unwrap_or_else(|| REVENANT_SUMMON_KEY_LABELS[index].to_string());
+        let key_font = 18.0 * ui_scale;
+        let key_box_w = match (pad_uvs, icons.controller_buttons) {
+            (Some(_), Some(_)) => key_size,
+            _ => key_size.max(crate::revenant_family_names::name_text_width(key_font, &key_label) + 12.0 * ui_scale),
+        };
+        let key_max = [key_min[0] + key_box_w, key_min[1] + key_size];
+        if stance {
+            if let (Some((uv_min, uv_max)), Some(texture_id)) = (pad_uvs, icons.controller_buttons) {
+                draw.add_image(texture_id, key_min, key_max)
+                    .uv_min(uv_min)
+                    .uv_max(uv_max)
+                    .col(ImColor32::from_rgba(255, 255, 255, if summon.active { 245 } else { 185 }))
+                    .build();
+            } else {
+                draw.add_rect(key_min, key_max, ImColor32::from_rgba(12, 17, 28, 178))
+                    .filled(true)
+                    .build();
+                draw.add_rect(
+                    key_min,
+                    key_max,
+                    ImColor32::from_rgba(212, 226, 255, if summon.active { 218 } else { 150 }),
+                )
+                .thickness(1.0 * scale)
                 .build();
-        } else {
-            draw.add_rect(key_min, key_max, ImColor32::from_rgba(12, 17, 28, 178))
-                .filled(true)
-                .build();
-            draw.add_rect(
-                key_min,
-                key_max,
-                ImColor32::from_rgba(212, 226, 255, if summon.active { 218 } else { 150 }),
-            )
-            .thickness(1.0 * scale)
-            .build();
-            draw_sized_text(
-                [key_min[0] + 5.5 * ui_scale, key_min[1] + 1.0 * ui_scale],
-                18.0 * ui_scale,
-                ImColor32::from_rgba(232, 238, 255, if summon.active { 245 } else { 185 }),
-                REVENANT_SUMMON_KEY_LABELS[index],
-            );
+                // same serif face as the family names (ProggyClean looked out of place, user 2026-12-06)
+                let key_alpha = if summon.active { 245 } else { 185 };
+                crate::revenant_family_names::draw_family_name(
+                    [key_min[0] + 6.0 * ui_scale, key_min[1] + 3.0 * ui_scale],
+                    key_font,
+                    ImColor32::from_rgba(232, 238, 255, key_alpha),
+                    key_alpha,
+                    &key_label,
+                );
+            }
         }
 
-        draw_sized_text(
-            [snap_px(base_x + 100.0 * ui_scale), snap_px(y + 19.0 * ui_scale)],
+        // NR CL_MenuText 332001-332003 in the game language, drawn with that language's name font
+        // (revenant_family_names.rs); size and colour unchanged. Without the key prompt the name
+        // starts at the HP bar's x, as NR's MainGauge places Name and HP right of the icon.
+        let name_alpha = if summon.active { 245 } else { 190 };
+        let name_x = if stance { 70.0 + key_box_w / ui_scale } else { 74.0 };
+        crate::revenant_family_names::draw_family_name(
+            [snap_px(base_x + name_x * ui_scale), snap_px(y + 19.0 * ui_scale)],
             19.0 * ui_scale,
-            ImColor32::from_rgba(230, 236, 252, if summon.active { 245 } else { 190 }),
-            REVENANT_SUMMON_NAMES[index],
+            ImColor32::from_rgba(230, 236, 252, name_alpha),
+            name_alpha,
+            crate::revenant_family_names::family_name(index),
         );
 
         let hp_ratio = summon.hp_ratio.clamp(0.0, 1.0);
@@ -1413,8 +1447,17 @@ const REVENANT_SUMMON_FRAME_UV_MIN: [f32; 2] = [0.5 / 1024.0, 0.5 / 512.0];
 const REVENANT_SUMMON_FRAME_UV_MAX: [f32; 2] = [255.5 / 1024.0, 255.5 / 512.0];
 const REVENANT_SUMMON_HP_UV_MIN: [f32; 2] = [0.0, 0.5];
 const REVENANT_SUMMON_HP_UV_MAX: [f32; 2] = [408.0 / 1024.0, 280.0 / 512.0];
-const REVENANT_SUMMON_KEY_LABELS: [&str; REVENANT_SUMMON_COUNT] = ["Q", "T", "E"];
-const REVENANT_SUMMON_NAMES: [&str; REVENANT_SUMMON_COUNT] = ["Helen", "Frederick", "Sebastian"];
+/// Fallback when the game key config cannot be read.
+const REVENANT_SUMMON_KEY_LABELS: [&str; REVENANT_SUMMON_COUNT] = ["LMB", "Shift+LMB", "RMB"];
+/// Game key config actions of the stance summons R1/R2/L1: attack, strong attack, guard (key_conflict.rs).
+const REVENANT_SUMMON_KEY_ACTIONS: [usize; REVENANT_SUMMON_COUNT] = [17, 18, 19];
+/// SB_KG.png PlayStation glyphs (checked on the atlas).
+const REVENANT_SUMMON_PS_BUTTON_UVS: [([f32; 2], [f32; 2]); REVENANT_SUMMON_COUNT] = [
+    atlas_uv_rect(210.0, 420.0, 66.0, 66.0, 512.0, 512.0), // R1
+    atlas_uv_rect(436.0, 70.0, 66.0, 66.0, 512.0, 512.0),  // R2
+    atlas_uv_rect(350.0, 210.0, 66.0, 66.0, 512.0, 512.0), // L1
+];
+// Family names: revenant_family_names::family_name (NR text in the game language) replaces the English-only table.
 const REVENANT_SUMMON_PAD_BUTTON_UVS: [([f32; 2], [f32; 2]); REVENANT_SUMMON_COUNT] = [
     atlas_uv_rect(70.0, 292.0, 66.0, 66.0, 512.0, 512.0), // KG_R1
     atlas_uv_rect(140.0, 350.0, 66.0, 66.0, 512.0, 512.0), // KG_R2

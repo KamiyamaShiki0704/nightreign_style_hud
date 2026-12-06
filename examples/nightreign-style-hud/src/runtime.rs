@@ -78,11 +78,11 @@ fn install_ironeye_runtime_tasks_once() {
             CSTaskGroupIndex::DrawParamUpdate,
         );
         let sound_step = task_imp.run_recurring(
-            ironeye_precision_window_task as fn(&FD4TaskData),
+            precision_window_task_sound as fn(&FD4TaskData),
             CSTaskGroupIndex::SoundStep,
         );
         let post_physics = task_imp.run_recurring(
-            ironeye_precision_window_task as fn(&FD4TaskData),
+            precision_window_task_post_physics as fn(&FD4TaskData),
             CSTaskGroupIndex::ChrIns_PostPhysics,
         );
         let camera_directed_motion = task_imp.run_recurring(
@@ -90,7 +90,7 @@ fn install_ironeye_runtime_tasks_once() {
             CSTaskGroupIndex::ChrIns_PostPhysics,
         );
         let pre_damage = task_imp.run_recurring(
-            ironeye_precision_window_task as fn(&FD4TaskData),
+            precision_window_task_dmg_pre as fn(&FD4TaskData),
             CSTaskGroupIndex::DmgMan_Pre,
         );
         let post_damage = task_imp.run_recurring(
@@ -131,42 +131,95 @@ fn install_ironeye_runtime_tasks_once() {
 }
 
 fn ironeye_pre_behavior_task(_: &FD4TaskData) {
+    phase_mark(0);
+    hook_perf!("task pre-behavior");
+    let _perf = PerfScope::new(0);
+    update_nightfarer_input_before_behavior();
     update_undertaker_auto_dodge_before_behavior();
     restore_ironeye_precision_before_behavior();
 }
 
+fn update_nightfarer_input_before_behavior() {
+    let Ok(world_chr_man) = (unsafe { WorldChrMan::instance_mut() }) else {
+        return;
+    };
+    coop_frame(world_chr_man);
+    if let Some(player) = world_chr_man.main_player.as_mut() {
+        nightfarer_input::update_player(player);
+        update_nightfarer_slots(player);
+    }
+    if NATIVE_FOOKSHOT {
+        update_native_fookshot(world_chr_man);
+    } else {
+        update_hookshot_pull(world_chr_man);
+    }
+}
+
 fn ironeye_pre_camera_task(_: &FD4TaskData) {
+    phase_mark(1);
+    hook_perf!("task pre-cloth (duchess phantom)");
     suppress_ironeye_precision_before_camera();
+    // Transplantation B53: Duchess Restage phantom record/replay on the game thread (ChrIns_PreClothSafe).
+    duchess_phantom_task();
 }
 
 fn ironeye_post_camera_task(_: &FD4TaskData) {
+    phase_mark(2);
+    hook_perf!("task draw-param update");
     update_ironeye_precision_view_after_camera();
 }
 
+// build.md B73: one entry per task group so the frame-phase timing can tell them apart
+fn precision_window_task_sound(data: &FD4TaskData) {
+    phase_mark(3);
+    ironeye_precision_window_task(data);
+}
+
+fn precision_window_task_post_physics(data: &FD4TaskData) {
+    phase_mark(4);
+    ironeye_precision_window_task(data);
+}
+
+fn precision_window_task_dmg_pre(data: &FD4TaskData) {
+    phase_mark(6);
+    ironeye_precision_window_task(data);
+}
+
 fn ironeye_precision_window_task(_: &FD4TaskData) {
+    hook_perf!("task precision window x3");
     hide_revenant_native_summon_hud_if_revenant();
     restore_ironeye_precision_for_projectiles();
 }
 
 fn camera_directed_motion_task(_: &FD4TaskData) {
+    phase_mark(5);
+    hook_perf!("task camera-directed motion");
     apply_camera_directed_position_delta_if_active();
 }
 
 fn ironeye_post_damage_task(_: &FD4TaskData) {
+    phase_mark(7);
+    hook_perf!("task post-damage");
     hide_revenant_native_summon_hud_if_revenant();
     suppress_ironeye_precision_before_menu();
 }
 
 fn revenant_menu_man_task(_: &FD4TaskData) {
+    phase_mark(8);
+    hook_perf!("task menu");
     hide_revenant_native_summon_hud_if_revenant();
 }
 
 fn ironeye_post_scaleform_task(_: &FD4TaskData) {
+    phase_mark(9);
+    hook_perf!("task post-scaleform");
     hide_revenant_native_summon_hud_if_revenant();
     finish_ironeye_precision_frame_after_scaleform();
 }
 
 fn ironeye_draw_pre_task(_: &FD4TaskData) {
+    phase_mark(10);
+    hook_perf!("task draw-pre");
     hide_revenant_native_summon_hud_if_revenant();
     restore_ironeye_visual_camera_for_draw();
 }
@@ -719,3 +772,182 @@ fn restore_normal_game_camera_state() {
     game_man.cam_zoom_reset_previous_distance = state.zoom_reset_previous_distance;
     game_man.cam_override_check_collisions = state.override_check_collisions;
 }
+
+// --- ER native spirit-ash ("Buddy") HUD, hidden while the role is Revenant -----------------------
+// Transplantation feat-nr-nightfarers-to-er, 20261119-revenant-hud. Static RE of ER 2.7.2.0:
+//   0x76faf0 CSFeManImp update: 0x772f00 (fill frontend_values) and then, in the same call,
+//            0x735220 -> FrontEndView vft[2] 0x8d4220 -> 0x8c8c60 -> 0x8ca1c0 -> 0x8c2600, the view
+//            of the 01_000_FE "Buddy" clip (gold item plate + ItemName + GaugeList Item_0..4 HP bars).
+//   0x772f00 calls 0x771ed0 at 0x77304e; 0x771ed0 rewrites the Buddy block every frame:
+//            values+0x4CD8 panel visible = (player has buddies || stateInfo 373) && !stateInfo 457,
+//            +0x4CD9 standby icon, +0x4CE0 item icon, +0x4D20 item name, +0x4D58 summoned count,
+//            +0x4D5C flicker, +0x4D60 5 x 0x18 gauges (handle, hp, max). (values = CSFeManImp+0x80)
+// The view consumes the block inside the same CSFeMan update, so writes from FD4 task groups (the
+// older hide_revenant_native_summon_hud path) are overwritten before the view reads them, and the
+// panel flag itself was never cleared. This hook runs right after the 0x771ed0 call and clears the
+// block while the local player is the Revenant; the view then hides the clip, list and gauges.
+const NATIVE_BUDDY_HUD_SITE_RVA: usize = 0x77304e;
+/// Hook after the call: `movaps xmm1,xmm6; mov rcx,rbx; call 0x773ce0; mov r8,rdi` (14 bytes moved).
+const NATIVE_BUDDY_HUD_HOOK_OFFSET: usize = 5;
+const NATIVE_BUDDY_HUD_SITE_BYTES: [u8; 19] = [
+    0xe8, 0x7d, 0xee, 0xff, 0xff, // call 0x771ed0 (Buddy block update)
+    0x0f, 0x28, 0xce, // movaps xmm1, xmm6   <- hook, rbx = CSFeManImp
+    0x48, 0x8b, 0xcb, // mov rcx, rbx
+    0xe8, 0x82, 0x0c, 0x00, 0x00, // call 0x773ce0
+    0x4c, 0x8b, 0xc7, // mov r8, rdi
+];
+const NATIVE_BUDDY_HUD_VISIBLE_OFFSET: usize = 0x4CD8;
+const NATIVE_BUDDY_HUD_STANDBY_OFFSET: usize = 0x4CD9;
+const NATIVE_BUDDY_HUD_FLICKER_OFFSET: usize = 0x4D5C;
+const NATIVE_BUDDY_HUD_COUNT_OFFSET: usize =
+    std::mem::offset_of!(eldenring::cs::FrontEndViewValues, summoned_spirit_ash_count);
+const NATIVE_BUDDY_HUD_GAUGES_OFFSET: usize =
+    std::mem::offset_of!(eldenring::cs::FrontEndViewValues, spirit_ash_display);
+const _: () = {
+    assert!(std::mem::offset_of!(CSFeManImp, frontend_values) == 0x80);
+    assert!(NATIVE_BUDDY_HUD_COUNT_OFFSET == 0x4D58);
+    assert!(NATIVE_BUDDY_HUD_GAUGES_OFFSET == 0x4D60);
+    assert!(std::mem::size_of::<eldenring::cs::CSFeSpiritAshDisplay>() == 0x18);
+};
+
+static INSTALL_NATIVE_BUDDY_HUD_HOOK: Once = Once::new();
+static NATIVE_BUDDY_HUD_HIDE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn install_native_buddy_hud_hook_once() {
+    INSTALL_NATIVE_BUDDY_HUD_HOOK.call_once(|| {
+        let site = Program::current().image().as_ptr() as usize + NATIVE_BUDDY_HUD_SITE_RVA;
+        let actual = unsafe {
+            std::slice::from_raw_parts(site as *const u8, NATIVE_BUDDY_HUD_SITE_BYTES.len())
+        };
+        if actual != NATIVE_BUDDY_HUD_SITE_BYTES {
+            log_line(format!(
+                "[revenant] native Buddy HUD hook skipped: bytes at 0x{NATIVE_BUDDY_HUD_SITE_RVA:X} differ (not ER 2.7.2.0?)"
+            ));
+            return;
+        }
+        match unsafe {
+            ilhook::x64::hook_closure_jmp_back(
+                site + NATIVE_BUDDY_HUD_HOOK_OFFSET,
+                |regs: *mut ilhook::x64::Registers| native_buddy_hud_hook(regs),
+                ilhook::x64::CallbackOption::None,
+                ilhook::x64::HookFlags::empty(),
+            )
+        } {
+            Ok(hook) => {
+                std::mem::forget(hook);
+                log_line(format!(
+                    "[revenant] native Buddy HUD hook installed at 0x{:X}",
+                    NATIVE_BUDDY_HUD_SITE_RVA + NATIVE_BUDDY_HUD_HOOK_OFFSET
+                ));
+            }
+            Err(error) => log_line(format!("[revenant] native Buddy HUD hook failed: {error:?}")),
+        }
+    });
+}
+
+fn native_buddy_hud_hook(regs: *mut ilhook::x64::Registers) {
+    hook_perf!("native buddy hud");
+    let fe_man_ptr = unsafe { (*regs).rbx } as usize;
+    if fe_man_ptr == 0 || !local_player_is_revenant() {
+        return;
+    }
+    let Ok(fe_man) = (unsafe { CSFeManImp::instance_mut() }) else {
+        return;
+    };
+    if fe_man as *mut CSFeManImp as usize != fe_man_ptr {
+        return;
+    }
+    unsafe { suppress_native_buddy_hud_block(&mut fe_man.frontend_values) };
+    if !NATIVE_BUDDY_HUD_HIDE_LOGGED.swap(true, Ordering::Relaxed) {
+        log_line("[revenant] native Buddy HUD block cleared (first frame as Revenant)");
+    }
+}
+
+fn local_player_is_revenant() -> bool {
+    let Ok(world_chr_man) = (unsafe { WorldChrMan::instance() }) else {
+        return false;
+    };
+    let Some(player) = world_chr_man.main_player.as_ref() else {
+        return false;
+    };
+    let active_effects = player
+        .chr_ins
+        .special_effect
+        .entries()
+        .map(|entry| entry.param_id)
+        .collect::<Vec<_>>();
+    active_role_from_effects(&active_effects) == Some(Role::Revenant)
+}
+
+/// Clears the Buddy block the way 0x771ed0 leaves it with no buddies (flag 0, count 0, handles -1).
+/// Only the Buddy block is touched (item icon / name strings stay as the engine wrote them).
+///
+/// # Safety
+/// `values` must point to a live `FrontEndViewValues`.
+unsafe fn suppress_native_buddy_hud_block(values: *mut eldenring::cs::FrontEndViewValues) {
+    let base = values as *mut u8;
+    unsafe {
+        base.add(NATIVE_BUDDY_HUD_VISIBLE_OFFSET).write(0);
+        base.add(NATIVE_BUDDY_HUD_STANDBY_OFFSET).write(0);
+        base.add(NATIVE_BUDDY_HUD_FLICKER_OFFSET).write(0);
+        (base.add(NATIVE_BUDDY_HUD_COUNT_OFFSET) as *mut u32).write(0);
+        let gauges = &mut *(base.add(NATIVE_BUDDY_HUD_GAUGES_OFFSET)
+            as *mut [eldenring::cs::CSFeSpiritAshDisplay; 5]);
+        for gauge in gauges {
+            gauge.suppress();
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_buddy_hud_tests {
+    use super::*;
+
+    fn rel32_target(site_rva: usize, bytes: &[u8]) -> usize {
+        assert_eq!(bytes[0], 0xe8);
+        let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        (site_rva as i64 + 5 + rel as i64) as usize
+    }
+
+    #[test]
+    fn hook_site_follows_the_buddy_block_update_call() {
+        assert_eq!(
+            rel32_target(NATIVE_BUDDY_HUD_SITE_RVA, &NATIVE_BUDDY_HUD_SITE_BYTES[0..5]),
+            0x771ed0
+        );
+        assert_eq!(
+            rel32_target(NATIVE_BUDDY_HUD_SITE_RVA + 11, &NATIVE_BUDDY_HUD_SITE_BYTES[11..16]),
+            0x773ce0
+        );
+        // ilhook moves >= 14 bytes from the hook; they end on an instruction boundary here.
+        assert_eq!(NATIVE_BUDDY_HUD_SITE_BYTES.len() - NATIVE_BUDDY_HUD_HOOK_OFFSET, 14);
+    }
+
+    #[test]
+    fn suppressed_block_matches_the_engine_no_buddy_state() {
+        // Raw buffer: no reference to a whole FrontEndViewValues is ever formed.
+        let words = std::mem::size_of::<eldenring::cs::FrontEndViewValues>() / 8 + 1;
+        let mut buffer = vec![0x0101_0101_0101_0101u64; words];
+        let base = buffer.as_mut_ptr() as *mut u8;
+        unsafe { suppress_native_buddy_hud_block(base as *mut eldenring::cs::FrontEndViewValues) };
+        let byte = |offset: usize| unsafe { *base.add(offset) };
+        let word = |offset: usize| unsafe { (base.add(offset) as *const u32).read() };
+        assert_eq!(byte(NATIVE_BUDDY_HUD_VISIBLE_OFFSET), 0);
+        assert_eq!(byte(NATIVE_BUDDY_HUD_STANDBY_OFFSET), 0);
+        assert_eq!(byte(NATIVE_BUDDY_HUD_FLICKER_OFFSET), 0);
+        assert_eq!(word(0x4D58), 0);
+        for gauge in 0..5 {
+            let at = 0x4D60 + gauge * 0x18;
+            assert_eq!(word(at), u32::MAX, "gauge {gauge} handle selector");
+            assert_eq!(word(at + 8), 0, "gauge {gauge} hp");
+            assert_eq!(word(at + 0x14), 0, "gauge {gauge} max hp");
+        }
+        // Item icon (+0x4CE0) and item name (+0x4D20) stay as the engine wrote them.
+        assert_eq!(byte(0x4CE0), 0x01);
+        assert_eq!(byte(0x4D20), 0x01);
+        // Nothing outside the Buddy block is touched.
+        assert_eq!(byte(NATIVE_BUDDY_HUD_VISIBLE_OFFSET - 1), 0x01);
+        assert_eq!(byte(0x4DD8), 0x01);
+    }
+}
+

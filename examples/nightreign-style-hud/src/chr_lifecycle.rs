@@ -105,6 +105,12 @@ pub(crate) enum DestroyOutcome {
     EntryMismatch,
     /// The handle does not resolve and no entry was reachable.
     NotFound,
+    /// WorldChrMan's release list could not be located or validated; nothing was
+    /// changed, and the engine still releases the unit itself on the next reset.
+    ReleaseListUnverified,
+    /// The engine already released this character itself (native release flag set);
+    /// its own deferred deletion frees it, so ownership is dropped without a free.
+    EngineReleasing,
 }
 
 impl DestroyOutcome {
@@ -114,6 +120,8 @@ impl DestroyOutcome {
             Self::AllocatorUnavailable => "allocator-unavailable",
             Self::EntryMismatch => "entry-mismatch",
             Self::NotFound => "not-found",
+            Self::ReleaseListUnverified => "release-list-unverified",
+            Self::EngineReleasing => "engine-releasing",
         }
     }
 }
@@ -443,6 +451,7 @@ pub(crate) fn destroy_summon(
     world_chr_man: &mut WorldChrMan,
     handle: FieldInsHandle,
 ) -> DestroyOutcome {
+    let started = std::time::Instant::now();
     let entry = match lookup_entry(world_chr_man, handle) {
         EntryLookup::Resolved(resolved) => resolved.entry,
         EntryLookup::Mismatch => return DestroyOutcome::EntryMismatch,
@@ -458,6 +467,11 @@ pub(crate) fn destroy_summon(
     else {
         return DestroyOutcome::NotFound;
     };
+    // build.md B66: the native release (0x50b5c0; at a bonfire rest it runs for every character on the release list)
+    // sets +0x1c5 bit 5 and hands the character to the engine's deferred deletion. Freeing it too would free it twice.
+    if unsafe { *(chr_ptr as *const u8).add(CHR_RELEASE_FLAGS_OFFSET) } & CHR_NATIVE_RELEASE_BIT != 0 {
+        return DestroyOutcome::EngineReleasing;
+    }
 
     // Resolve ownership BEFORE destruction, exactly as ChrSet::free_chr_list does.
     // The deleting destructor uses CRT delete, which is not valid for every
@@ -481,6 +495,11 @@ pub(crate) fn destroy_summon(
     if player == 0 {
         return DestroyOutcome::AllocatorUnavailable;
     }
+    // Last check before any mutation: a list we cannot validate means no free, so
+    // the engine's own reset releases the (inert) unit instead of a freed pointer.
+    let Some(release_list) = remove_from_release_list(world_chr_man, chr_ptr as usize) else {
+        return DestroyOutcome::ReleaseListUnverified;
+    };
     release_event_ids_for_handle(world_chr_man, handle);
     clear_player_lock_on(world_chr_man, handle);
     clear_debug_creator_pointer(world_chr_man, chr_ptr.cast_const());
@@ -512,9 +531,126 @@ pub(crate) fn destroy_summon(
         last_observation: None,
     });
     crate::log_line(format_args!(
-        "summon retirement: handle={handle} phase=detached character={chr_ptr:p} tasks_unregistered=6"
+        "summon retirement: handle={handle} phase=detached character={chr_ptr:p} tasks_unregistered=6 release_list={} detach={:.1}ms",
+        if release_list { "removed" } else { "absent" },
+        started.elapsed().as_secs_f32() * 1000.0
     ));
     DestroyOutcome::RetirementStarted
+}
+
+/// build.md B66: WorldChrMan keeps a list of characters that it releases itself on a world reset such as a bonfire
+/// rest (2.7.2: a DLVector at +0x1e638, just before the debug creator). Debug-created characters are on it. The
+/// native release (`0x50b5c0`) removes a character from this list before anything else; our retirement frees such
+/// characters itself, so it has to remove them too. Otherwise the next reset releases a freed character (the B65
+/// bonfire crash at `0x3eeb55`, reading `+0x190` of a Restage clone destroyed 2.5 s earlier).
+///
+/// The field offset is read from the game's own membership test (`0x5098c0` in 2.7.2), found by its exact body.
+///
+/// `ChrIns.chr_flags1c5` bit 5: set by the native release (`or byte ptr [chr+1C5h],20h` in `0x50b5c0`); none of our
+/// code writes it (we only touch bits 3, 4 and 7 of this byte).
+const CHR_RELEASE_FLAGS_OFFSET: usize = 0x1c5;
+const CHR_NATIVE_RELEASE_BIT: u8 = 0x20;
+const RELEASE_LIST_CONTAINS: [Option<u8>; 40] = {
+    const fn b(v: u8) -> Option<u8> {
+        Some(v)
+    }
+    [
+        b(0x4c), b(0x8b), b(0x81), None, None, None, None, // mov r8,[rcx+end]
+        b(0x48), b(0x8b), b(0x81), None, None, None, None, // mov rax,[rcx+begin]
+        b(0x4c), b(0x3b), b(0xc0), b(0x74), b(0x11), // cmp r8,rax; je
+        b(0x48), b(0x39), b(0x10), b(0x74), b(0x09), // cmp [rax],rdx; je
+        b(0x48), b(0x83), b(0xc0), b(0x08), // add rax,8
+        b(0x49), b(0x3b), b(0xc0), b(0x75), b(0xf2), // cmp rax,r8; jne
+        b(0x4c), b(0x3b), b(0xc0), b(0x0f), b(0x95), b(0xc0), b(0xc3), // cmp r8,rax; setne al; ret
+    ]
+};
+
+/// Offset of the release list's `begin` field inside WorldChrMan, from the membership test's body.
+fn release_list_begin_offset(code: &[u8]) -> Option<usize> {
+    let matches = code.len() >= RELEASE_LIST_CONTAINS.len()
+        && code
+            .iter()
+            .zip(RELEASE_LIST_CONTAINS.iter())
+            .all(|(byte, expected)| expected.is_none_or(|expected| *byte == expected));
+    if !matches {
+        return None;
+    }
+    let end = u32::from_le_bytes(code[3..7].try_into().ok()?) as usize;
+    let begin = u32::from_le_bytes(code[10..14].try_into().ok()?) as usize;
+    // DLVector { allocator, begin, end, capacity }: end directly follows begin.
+    (end == begin + 8 && begin >= 8 && begin < 0x40000).then_some(begin)
+}
+
+static RELEASE_LIST_BEGIN: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
+    use pelite::pe64::{Pe, PeObject};
+    let program = fromsoftware_shared::program::Program::current();
+    let image = program.image();
+    let code_range = program.headers().code_range();
+    let start = code_range.start as usize;
+    let end = (code_range.end as usize).min(image.len());
+    let rva = crate::find_unique_pattern_in_range(image, start, end, &RELEASE_LIST_CONTAINS)?;
+    release_list_begin_offset(&image[rva..])
+});
+
+/// Locates the release list once (a full code scan; call it during initialization).
+pub(crate) fn release_list_begin() -> Option<usize> {
+    *RELEASE_LIST_BEGIN
+}
+
+/// Removes `chr` from WorldChrMan's release list exactly as the native release does (shift the tail, end -= 8).
+/// `Some(true)` removed, `Some(false)` not listed, `None` list not located or not a valid vector (nothing changed).
+/// FrameEnd only: the engine reads and edits this list on the main thread during the frame.
+fn remove_from_release_list(world_chr_man: &mut WorldChrMan, chr: usize) -> Option<bool> {
+    let begin_field = (world_chr_man as *mut WorldChrMan as usize).checked_add(release_list_begin()?)?;
+    let (begin, end, capacity) = unsafe {
+        (
+            *(begin_field as *const usize),
+            *((begin_field + 8) as *const usize),
+            *((begin_field + 16) as *const usize),
+        )
+    };
+    if begin > end || end > capacity || (end - begin) % 8 != 0 || (end - begin) / 8 > 65536 {
+        return None;
+    }
+    if begin == end {
+        return Some(false);
+    }
+    if !readable_range(begin, end - begin) {
+        return None;
+    }
+    let entries = unsafe { std::slice::from_raw_parts_mut(begin as *mut usize, (end - begin) / 8) };
+    if !erase_first(entries, chr) {
+        return Some(false);
+    }
+    unsafe { *((begin_field + 8) as *mut usize) = end - 8 };
+    Some(true)
+}
+
+/// Shifts everything after the first `value` one slot down (the caller then shortens the vector by one).
+fn erase_first(entries: &mut [usize], value: usize) -> bool {
+    let Some(index) = entries.iter().position(|&entry| entry == value) else {
+        return false;
+    };
+    entries.copy_within(index + 1.., index);
+    true
+}
+
+fn readable_range(address: usize, size: usize) -> bool {
+    let mut region = MEMORY_BASIC_INFORMATION::default();
+    (unsafe {
+        VirtualQuery(
+            Some(address as *const _),
+            &mut region,
+            std::mem::size_of_val(&region),
+        )
+    }) != 0
+        && region.State == MEM_COMMIT
+        && region.Protect.0 & 0xcc != 0 // PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        && region.Protect.0 & PAGE_GUARD.0 == 0
+        && address
+            .checked_add(size)
+            .zip((region.BaseAddress as usize).checked_add(region.RegionSize))
+            .is_some_and(|(end, limit)| end <= limit)
 }
 
 /// Releases every event id of a summon that is on its way out.
@@ -733,6 +869,34 @@ mod retirement_binding_tests {
         let mut bad_task = *tasks;
         bad_task[0x1a] ^= 1;
         assert!(!task_cleanup_matches(&bad_task));
+    }
+    #[test]
+    fn b66_release_list_offset_comes_from_the_native_membership_test() {
+        // eldenring.exe 2.7.2 RVA 0x5098c0 (bytes read from the shipped executable).
+        let code: [u8; 40] = [
+            0x4c, 0x8b, 0x81, 0x48, 0xe6, 0x01, 0x00, 0x48, 0x8b, 0x81, 0x40, 0xe6, 0x01, 0x00, 0x4c,
+            0x3b, 0xc0, 0x74, 0x11, 0x48, 0x39, 0x10, 0x74, 0x09, 0x48, 0x83, 0xc0, 0x08, 0x49, 0x3b,
+            0xc0, 0x75, 0xf2, 0x4c, 0x3b, 0xc0, 0x0f, 0x95, 0xc0, 0xc3,
+        ];
+        assert_eq!(release_list_begin_offset(&code), Some(0x1e640));
+        let mut changed = code;
+        changed[0x16] ^= 1; // a different comparison is not this function
+        assert_eq!(release_list_begin_offset(&changed), None);
+        let mut apart = code;
+        apart[3] = 0x50; // end no longer right after begin
+        assert_eq!(release_list_begin_offset(&apart), None);
+        assert_eq!(release_list_begin_offset(&code[..39]), None);
+        assert_eq!(std::mem::offset_of!(ChrIns, chr_flags1c5), CHR_RELEASE_FLAGS_OFFSET);
+    }
+    #[test]
+    fn b66_release_list_erase_matches_the_native_shift() {
+        let mut list = [1usize, 2, 3, 2, 4];
+        assert!(erase_first(&mut list, 2));
+        assert_eq!(list[..4], [1, 3, 2, 4]); // the caller then moves end back one slot
+        assert!(!erase_first(&mut list[..4], 9));
+        let mut last = [5usize, 6];
+        assert!(erase_first(&mut last, 6));
+        assert_eq!(last[..1], [5]);
     }
 }
 

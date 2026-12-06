@@ -2,6 +2,10 @@
 /// # Safety
 pub unsafe extern "C" fn DllMain(hmodule: HINSTANCE, reason: u32, _: *mut c_void) -> i32 {
     revenant_cleanup::MODULE.store(hmodule.0 as usize, Ordering::Relaxed);
+    // DLL_PROCESS_ATTACH: ERNativeUI only accepts registrations in the first seconds after launch.
+    if reason == 1 {
+        nightfarer_input::start(hmodule.0 as usize);
+    }
     debug::initialize_checked::<ImguiDx12Hooks>(
         hmodule,
         reason,
@@ -76,9 +80,30 @@ fn scale_legacy_4k_pixels(value: f32, scale: f32) -> f32 {
     value * scale / HUD_LEGACY_4K_SCALE
 }
 
+/// A Revenant family member is out: the summon slot the DLL tracks, or one of the active markers
+/// 880555/880556/880557 on the player (the slot covers the bind frames before the marker is set).
+fn revenant_family_present(snapshot: &HudSnapshot) -> bool {
+    if snapshot.revenant_summons.iter().any(|summon| summon.active) {
+        return true;
+    }
+    let Ok(world_chr_man) = (unsafe { WorldChrMan::instance() }) else {
+        return false;
+    };
+    let Some(player) = world_chr_man.main_player.as_ref() else {
+        return false;
+    };
+    player
+        .chr_ins
+        .special_effect
+        .entries()
+        .any(|entry| REVENANT_SUMMON_ACTIVE_EFFECTS.contains(&entry.param_id))
+}
+
 impl ImguiRenderLoop for NightreignStyleHud {
     fn initialize(&mut self, ctx: &mut Context, render_context: &mut dyn RenderContext) {
         ctx.io_mut().config_flags |= hudhook::imgui::ConfigFlags::NO_MOUSE_CURSOR_CHANGE;
+        // before setup_fonts (hudhook 0.9.0 pipeline.rs 71-73): ProggyClean stays font 0, the name font comes after it
+        crate::revenant_family_names::add_family_name_font(ctx);
         self.icons.load(render_context);
         install_damage_hook_once();
         install_undertaker_auto_dodge_hook_once();
@@ -86,9 +111,13 @@ impl ImguiRenderLoop for NightreignStyleHud {
         install_camera_directed_position_hook_once();
         install_multi_lock_bullet_hook_once();
         install_ironeye_runtime_tasks_once();
+        // Transplantation 20261119-revenant-hud: hide ER's native spirit-ash ("Buddy") HUD as Revenant.
+        install_native_buddy_hud_hook_once();
     }
 
     fn render(&mut self, ui: &mut Ui) {
+        let _perf = PerfScope::new(1);
+        note_loading_screen(loading_state::screen_active());
         let Ok(_native_access) = revenant_cleanup::ACCESS.lock() else { return };
         revenant_cleanup::observe_session();
         let viewport = ui.io().display_size;
@@ -98,14 +127,24 @@ impl ImguiRenderLoop for NightreignStyleHud {
         let game_state = hud_game_state(now);
         if game_state.loading_cycle_changed {
             self.charges.begin_map_refresh();
+        } else if game_state.loading && self.charges.role == Some(Role::Duchess) {
+            self.charges.clear_duchess_replay();
         }
         self.charges.observe_revenant_cleanup_generation();
-        if game_state.hidden {
+        if game_state.pause_logic {
             return;
         }
         update_multi_lock_live_bullets();
         let _ = multi_lock_snapshot_targets();
-        let snapshot = self.charges.sync(now);
+        // build.md B72: nightfarer_debug.ini nightfarer_logic=0 / hud=0 (live) for frame-rate A/B tests
+        if revenant_cleanup::live_off("nightfarer_logic") {
+            return;
+        }
+        let hud_visible = !game_state.hidden && !revenant_cleanup::live_off("hud");
+        let snapshot = self.charges.sync(now, hud_visible);
+        if !hud_visible {
+            return;
+        }
         draw_resurrection_accumulation_ui(
             ui,
             self.charges.resurrection_accumulation_snapshot(),
@@ -212,23 +251,31 @@ impl ImguiRenderLoop for NightreignStyleHud {
                 self.icons.wylder_skill_lock,
                 self.scale,
             );
-        } else if role == Role::Revenant && !snapshot.revenant_skill_move_hud {
-            draw_revenant_static_summon_ui(
-                ui,
-                skill_center,
-                skill_radius,
-                &snapshot,
-                &self.icons.revenant,
-                self.scale,
-            );
         } else if role == Role::Revenant {
-            draw_revenant_skill_move_summon_ui(
-                ui,
-                viewport,
-                &snapshot,
-                &self.icons.revenant,
-                self.scale,
-            );
+            // Transplantation 20261119-revenant-hud: like NR's 01_000_FE Necromancer clip, the
+            // enlarged left family panel (MainGauge) stays up while a family member is out, not
+            // only in the summon stance (880554); the small rows by the skill slot (Gauge) show
+            // otherwise, so the family HP is never drawn twice.
+            let stance = snapshot.revenant_skill_move_hud;
+            if stance || revenant_family_present(&snapshot) {
+                draw_revenant_skill_move_summon_ui(
+                    ui,
+                    viewport,
+                    &snapshot,
+                    &self.icons.revenant,
+                    self.scale,
+                    stance,
+                );
+            } else {
+                draw_revenant_static_summon_ui(
+                    ui,
+                    skill_center,
+                    skill_radius,
+                    &snapshot,
+                    &self.icons.revenant,
+                    self.scale,
+                );
+            }
         }
         if snapshot.standalone_precision_aiming {
             draw_standalone_precision_reticle(
@@ -288,6 +335,7 @@ impl ImguiRenderLoop for NightreignStyleHud {
 
 struct LoadingHudGate {
     last_menu_load_counter: Option<i32>,
+    native_default_since: Option<Instant>,
     hide_until: Instant,
 }
 
@@ -295,6 +343,8 @@ struct LoadingHudGate {
 struct HudGameState {
     hidden: bool,
     loading_cycle_changed: bool,
+    loading: bool,
+    pause_logic: bool,
 }
 
 #[cfg(test)]
@@ -304,7 +354,7 @@ mod map_refresh_regression_tests {
     #[test]
     fn normal_game_hud_does_not_require_revenant_cleanup_session() {
         let now = Instant::now();
-        let mut gate = LoadingHudGate { last_menu_load_counter: None, hide_until: now };
+        let mut gate = LoadingHudGate::new(None, now);
         // The production render decision takes no cleanup-availability input.
         assert!(!gate.observe_state(Some(2), Some(false), false, now).hidden,
             "normal gameplay HUD disappeared because passive cleanup reported no session");
@@ -329,7 +379,7 @@ mod map_refresh_regression_tests {
     #[test]
     fn long_loading_stays_hidden_then_restores_after_completion() {
         let now = Instant::now();
-        let mut gate = LoadingHudGate { last_menu_load_counter: None, hide_until: now };
+        let mut gate = LoadingHudGate::new(None, now);
         assert!(!gate.observe_state(Some(2), Some(false), false, now).hidden);
         let begin = gate.observe_state(Some(3), Some(true), false, now);
         assert!(begin.hidden && begin.loading_cycle_changed);
@@ -343,7 +393,7 @@ mod map_refresh_regression_tests {
     #[test]
     fn initial_observation_during_loading_is_hidden_without_counter_change() {
         let now = Instant::now();
-        let mut gate = LoadingHudGate { last_menu_load_counter: None, hide_until: now };
+        let mut gate = LoadingHudGate::new(None, now);
         let state = gate.observe_state(Some(3), Some(true), false, now);
         assert!(state.hidden);
         assert!(!state.loading_cycle_changed);
@@ -352,13 +402,13 @@ mod map_refresh_regression_tests {
     #[test]
     fn ordinary_menu_keeps_elements_and_does_not_request_map_cleanup() {
         let now = Instant::now();
-        let mut gate = LoadingHudGate { last_menu_load_counter: Some(3), hide_until: now };
+        let mut gate = LoadingHudGate::new(Some(3), now);
         let mut charges = ChargeState::new(now);
         charges.push_recluse_element(RecluseElement::Fire);
         for menu_open in [true, false] {
             let state = gate.observe_state(Some(3), Some(false), menu_open, now);
             if state.loading_cycle_changed { charges.begin_map_refresh(); }
-            assert_eq!(state.hidden, menu_open);
+            assert!(state.hidden);
             assert!(charges.recluse_elements == [Some(RecluseElement::Fire), None, None]);
             assert!(!charges.recluse_map_refresh_cleanup_pending);
         }
@@ -390,11 +440,24 @@ mod map_refresh_regression_tests {
 }
 
 impl LoadingHudGate {
+    fn new(last_menu_load_counter: Option<i32>, now: Instant) -> Self {
+        Self { last_menu_load_counter, native_default_since: Some(now - Duration::from_secs(1)), hide_until: now }
+    }
+
     fn observe_state(&mut self, counter: Option<i32>, loading: Option<bool>, native_hidden: bool, now: Instant) -> HudGameState {
         let loading_cycle_changed = counter.is_some_and(|counter| self.observe_menu_load_counter(counter, now));
+        let native_grace = if native_hidden {
+            self.native_default_since = None;
+            false
+        } else {
+            now.duration_since(*self.native_default_since.get_or_insert(now)) < Duration::from_secs(1)
+        };
+        let pause_logic = loading == Some(true) || native_hidden || now < self.hide_until;
         HudGameState {
-            hidden: loading == Some(true) || native_hidden || now < self.hide_until,
+            hidden: pause_logic || native_grace,
+            pause_logic,
             loading_cycle_changed,
+            loading: loading == Some(true),
         }
     }
 
@@ -451,13 +514,16 @@ mod hud_resolution_scale_tests {
 }
 
 static LOADING_HUD_GATE: LazyLock<Mutex<LoadingHudGate>> = LazyLock::new(|| {
-    Mutex::new(LoadingHudGate {
-        last_menu_load_counter: None,
-        hide_until: Instant::now(),
-    })
+    Mutex::new(LoadingHudGate::new(None, Instant::now()))
 });
 
 const HUD_LOADING_HIDE_GRACE_SECONDS: f32 = 1.5;
+
+fn bonfire_animation(anim: i32) -> bool {
+    matches!(anim % 1_000_000, 60260 | 68000..=68002 | 68010..=68012 | 68020..=68024
+        | 68040..=68042 | 68100..=68101 | 68200..=68202 | 68205..=68207
+        | 68211..=68212 | 68216..=68217 | 68221..=68222 | 68226..=68227)
+}
 
 fn hud_game_state(now: Instant) -> HudGameState {
     let counter = unsafe { CSNowLoadingHelper::instance() }.ok().map(|loading| loading.menu_load_counter);
@@ -466,9 +532,15 @@ fn hud_game_state(now: Instant) -> HudGameState {
         .map(|fe_man| fe_man.hud_state != CSFeManHudState::Default)
         .unwrap_or(false);
     if let Ok(mut gate) = LOADING_HUD_GATE.lock() {
-        return gate.observe_state(counter, loading, native_hidden, now);
+        let mut state = gate.observe_state(counter, loading, native_hidden, now);
+        if !state.hidden {
+            state.hidden = unsafe { WorldChrMan::instance() }.ok()
+                .and_then(|world| world.main_player.as_ref())
+                .is_some_and(|player| bonfire_animation(crate::nightfarer_input::current_anim(player).0));
+        }
+        return state;
     }
-    HudGameState { hidden: true, loading_cycle_changed: false }
+    HudGameState { hidden: true, pause_logic: true, ..Default::default() }
 }
 
 #[cfg(test)]
@@ -476,12 +548,36 @@ mod loading_hud_gate_tests {
     use super::*;
 
     #[test]
+    fn menu_recovery_requires_a_continuous_second_of_default_hud() {
+        let start = Instant::now();
+        let mut gate = LoadingHudGate::new(None, start);
+        let mut hidden = |ms, menu| gate.observe_state(None, Some(false), menu, start + Duration::from_millis(ms)).hidden;
+        assert!(hidden(0, true));
+        assert!(hidden(400, false));
+        assert!(hidden(1399, false));
+        assert!(!hidden(1400, false));
+        assert!(hidden(1500, true));
+        assert!(hidden(1600, false));
+        assert!(hidden(2400, true));
+        assert!(hidden(2500, false));
+        assert!(hidden(3499, false));
+        assert!(!hidden(3500, false));
+    }
+
+    #[test]
+    fn bonfire_animation_matches_the_listed_local_ids() {
+        for id in [60260, 1_068_000, 68024, 68101, 68227] {
+            assert!(bonfire_animation(id));
+        }
+        for id in [-1, 68003, 68102, 68228] {
+            assert!(!bonfire_animation(id));
+        }
+    }
+
+    #[test]
     fn first_counter_initializes_without_reporting_a_refresh() {
         let now = Instant::now();
-        let mut gate = LoadingHudGate {
-            last_menu_load_counter: None,
-            hide_until: now,
-        };
+        let mut gate = LoadingHudGate::new(None, now);
 
         assert!(!gate.observe_menu_load_counter(10, now));
         assert_eq!(gate.last_menu_load_counter, Some(10));
@@ -490,10 +586,7 @@ mod loading_hud_gate_tests {
     #[test]
     fn changed_counter_reports_one_refresh_and_starts_grace_period() {
         let now = Instant::now();
-        let mut gate = LoadingHudGate {
-            last_menu_load_counter: Some(10),
-            hide_until: now,
-        };
+        let mut gate = LoadingHudGate::new(Some(10), now);
 
         assert!(gate.observe_menu_load_counter(11, now));
         assert!(gate.hide_until > now);

@@ -100,9 +100,10 @@ struct IroneyeWeaknessBurstSnapshot {
 #[derive(Clone, Copy)]
 struct IroneyeWeaknessMark {
     damage_module: usize,
+    /// Target HP seen last frame; the mark adds up HP lost while it is on (same source as the Duchess replay).
+    last_hp: i32,
     accumulated_damage: i32,
     threshold_damage: i32,
-    started_at: Instant,
     expires_at: Instant,
 }
 
@@ -305,12 +306,23 @@ struct RoleConfig {
 }
 
 const ROLE_COUNT: usize = 10;
+// Transplantation B80 (user 2026-11-26: "for now make the accumulation uniformly twice as fast as 335"): passive fill
+// time of the ultimate gauge, the same for every hero (NR HeroParam.ultimateArtCharge is 999.99 for all ten).
+const ULTIMATE_PASSIVE_FILL_SECONDS: f32 = 167.5;
 const ULTIMATE_HIT_GAIN: f32 = 0.008;
 const ULTIMATE_BIG_GAIN: f32 = 0.05;
 const SKILL_CONSUME_INTERVAL: f32 = 0.5;
 const ULTIMATE_HIT_GAIN_INTERVAL: f32 = 0.1;
 const ULTIMATE_KILL_GAIN_INTERVAL: f32 = 0.1;
 const ULTIMATE_CRITICAL_GAIN_INTERVAL: f32 = 0.5;
+/// build.md B88: the uncharged/air marker (NR event 1000 = 70.0) sits in a 0.1 s TAE window that re-applies it every
+/// frame after the DLL removes it; one discounted spend per window.
+const ULTIMATE_DISCOUNT_INTERVAL: f32 = 0.5;
+/// build.md B88: Guardian ultimate = 70 % at the jump (TAE 880022) + the rest while the landing is held
+/// (NR DragoonJumpLandLoop runs while env 375 > 0). NR's drain rate is not read out yet: the remaining 30 % in 3 s.
+const GUARDIAN_HOLD_DRAIN_PER_SECOND: f32 = 0.1;
+const GUARDIAN_LAND_ANIM: i32 = 610010;
+const GUARDIAN_LAND_LOOP_ANIM: i32 = 610011;
 const RECLUSE_ABSORB_INTERVAL: f32 = 0.3;
 const SCHOLAR_SCAN_GAIN_MIN: f32 = 0.055;
 const SCHOLAR_SCAN_GAIN_MAX: f32 = 1.0 / 2.4;
@@ -322,7 +334,8 @@ const SCHOLAR_SCAN_CLOSE_DISTANCE: f32 = 4.0;
 const SCHOLAR_DAMAGE_NUMBER_MAX: usize = 16;
 const IRONEYE_WEAKNESS_MAX_TARGETS: usize = 16;
 const IRONEYE_WEAKNESS_MAX_BURSTS: usize = 8;
-const IRONEYE_WEAKNESS_DURATION: f32 = 17.0;
+// build.md B80: NR relic 7280000 (weakPointValue 22, an NR-only field) is always on: 17 -> 22 s.
+const IRONEYE_WEAKNESS_DURATION: f32 = 22.0;
 const IRONEYE_WEAKNESS_THRESHOLD_MAX_HP_RATE: f32 = 0.20;
 const IRONEYE_WEAKNESS_FLASH_SECONDS: f32 = 3.0;
 const IRONEYE_WEAKNESS_MARK_SCALE: f32 = 5.0;
@@ -436,7 +449,8 @@ const SCHOLAR_SYMPATHY_HEAL_DAMAGE_RATE: f32 = 0.20;
 const SCHOLAR_DAMAGE_NUMBER_SECONDS: f32 = 1.25;
 const SCHOLAR_SPEFFECT_DAMAGE_IGNORE_SECONDS: f32 = 0.75;
 const SP_SCHOLAR_SYMPATHY_DAMAGE: i32 = 880865;
-const DUCHESS_REPLAY_RADIUS: f32 = 8.0;
+/// NR Restage bullet 30903000 hitRadius (user decision 2026-11-20: 8 m -> NR 15 m).
+const DUCHESS_REPLAY_RADIUS: f32 = 15.0;
 const DUCHESS_REPLAY_RATE: f32 = 0.50;
 const SP_DUCHESS_REPLAY_DAMAGE: i32 = 880365;
 // TODO: Duchess replay visual needs a real ReplayGhost/ghost_chr_set path, not HUD afterimages or SpEffect tinting.
@@ -444,6 +458,8 @@ const RECLUSE_TRANSIENT_OUTPUT_SECONDS: f32 = 0.35;
 const RECLUSE_BLOOD_SOUL_HP_RESTORE_RATE: f32 = 0.40;
 const RECLUSE_BLOOD_SOUL_FP_RESTORE_RATE: f32 = 0.10;
 const SP_RECLUSE_BLOOD_SOUL_FIXED_FP_BRAND: i32 = 883000;
+/// NR engine blood burst on hitting a Soulblood-branded enemy (imported under its NR id, Recluse closure plan).
+const SP_RECLUSE_BLOOD_SOUL_HIT_BURST: i32 = 706110;
 const RECLUSE_BLOOD_SOUL_FIXED_FP_RESTORE_RATE: f32 = 0.001;
 const RECLUSE_BLOOD_SOUL_DAMAGE_RESOLVE_DELAY: f32 = 0.06;
 const RECLUSE_BLOOD_SOUL_DAMAGE_EVENT_TTL: f32 = 0.75;
@@ -454,13 +470,40 @@ const REVENANT_SUMMON_DEATH_EFFECTS: [i32; REVENANT_SUMMON_COUNT] = [880551, 880
 const REVENANT_SUMMON_ACTIVE_EFFECTS: [i32; REVENANT_SUMMON_COUNT] = [880555, 880556, 880557];
 const SP_REVENANT_SKILL_MOVE_HUD: i32 = 880554;
 const REVENANT_BUDDY_PARAM_IDS: [u32; REVENANT_SUMMON_COUNT] = [27000000, 27100000, 27200000];
-const REVENANT_FAMILY_REGEN_PER_SECOND: f32 = 0.02;
+/// B89: NR BuddyParam inactiveSpEffectId 705061/705071/705081 (changeHpRate -1 = 1% max HP every motionInterval
+/// 0.6 / 1.5 / 2 s while the member is not out): Helen, Frederick, Sebastian, in REVENANT_BUDDY_PARAM_IDS order.
+const REVENANT_FAMILY_REGEN_PER_SECOND: [f32; REVENANT_SUMMON_COUNT] = [0.01 / 0.6, 0.01 / 1.5, 0.01 / 2.0];
 const REVENANT_SUMMON_REVIVE_READY_HP_RATIO: f32 = 0.50;
 const REVENANT_SUMMON_HP_RESTORE_SECONDS: f32 = 0.8;
 
 const UNDERTAKER_BUFF_SECONDS: f32 = 8.0;
 const UNDERTAKER_ENHANCED_BUFF_SECONDS: f32 = 15.0;
+/// build.md B67: NR trance tier 2 (CSChrTransModule 0x499330, PlayerCommonParam +0x20C = 45 of the 999.99 gauge of
+/// HeroParam.ultimateArtCharge) as a fraction of this DLL's 0-1 gauge; its SpEffect (attack x1.1, VFX 503910).
+const UNDERTAKER_TIER2_CHARGE: f32 = 45.0 / 999.99;
+const SP_UNDERTAKER_TRANCE_TIER2: i32 = 709051;
+
+fn undertaker_tier2_due(trance: bool, applied: bool, charge: f32) -> bool {
+    trance && !applied && charge >= UNDERTAKER_TIER2_CHARGE
+}
+/// build.md B58: a skill press edge this long after the trance buff started ends it (NR ExecTranceEnd); earlier edges
+/// belong to the press that started it (ERNativeUI reports the edge on its worker, sometimes after the HKS saw the hold).
+const UNDERTAKER_REPRESS_GRACE: Duration = Duration::from_millis(400);
 const UNDERTAKER_FREE_ULTIMATE_SECONDS: f32 = 4.0;
+/// build.md B70: nightfarer_debug.ini `full_meters=1` keeps skill and ultimate ready (tests only).
+static DEBUG_FULL_METERS: LazyLock<bool> = LazyLock::new(|| revenant_cleanup::debug_flag("full_meters"));
+/// build.md B68: NR's ultimate broadcast (every hero's TAE judge 7490 -> bullet 45 m -> SpEffect 709300 on allies). On the
+/// local Undertaker it opens the 4 s free-ultimate window; 880917 is the window marker the HKS core reads
+/// (NF_SP_UT_FREE_ULT -> IsBonusUlt). Other heroes keep 709300 as an inert 4 s marker.
+const SP_ULTIMATE_BROADCAST: i32 = 709300;
+const SP_UNDERTAKER_FREE_ULT_WINDOW: i32 = 880917;
+/// ER bullets skip their shooter (AoE buffs carry spEffectIDForShooter, e.g. GA bullet 2114); should the own broadcast
+/// still land, a 709300 this soon after the Undertaker's own 880021 is ignored so the free ultimate cannot chain.
+const UNDERTAKER_OWN_BROADCAST_GUARD: Duration = Duration::from_secs(3);
+
+fn undertaker_broadcast_opens_window(since_own_ultimate: Option<Duration>) -> bool {
+    since_own_ultimate.map_or(true, |age| age >= UNDERTAKER_OWN_BROADCAST_GUARD)
+}
 const EXECUTOR_TRANSFORM_SECONDS: f32 = 15.0;
 
 const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
@@ -470,7 +513,7 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         skill_kind: SkillKind::Timed,
         skill_cooldown: 8.0,
         skill_charges: 2,
-        ultimate_cooldown: 335.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
         discounted_ultimate: true,
         ultimate_full_cost: 0.7,
         skill_bytes: include_bytes!("../assets/Wylder_Skill.png"),
@@ -480,11 +523,12 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         role: Role::Guardian,
         sp_effect: 880100,
         skill_kind: SkillKind::Timed,
-        skill_cooldown: 14.0,
+        skill_cooldown: 13.5, // build.md B80: NR HeroParam characterAbilityCooldown 13.5
         skill_charges: 1,
-        ultimate_cooldown: 335.0,
-        discounted_ultimate: false,
-        ultimate_full_cost: 1.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
+        // build.md B88: NR a901 610000/615000 carry only event 1000 = 70.0 (TAE marker 880022).
+        discounted_ultimate: true,
+        ultimate_full_cost: 0.7,
         skill_bytes: include_bytes!("../assets/Guardian_Skill.png"),
         ultimate_bytes: include_bytes!("../assets/Guardian_Ultimate.png"),
     },
@@ -494,7 +538,7 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         skill_kind: SkillKind::Timed,
         skill_cooldown: 10.0,
         skill_charges: 2,
-        ultimate_cooldown: 335.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
         discounted_ultimate: true,
         ultimate_full_cost: 0.7,
         skill_bytes: include_bytes!("../assets/Ironeye_Skill.png"),
@@ -506,7 +550,7 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         skill_kind: SkillKind::Timed,
         skill_cooldown: 12.0,
         skill_charges: 1,
-        ultimate_cooldown: 335.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
         discounted_ultimate: false,
         ultimate_full_cost: 1.0,
         skill_bytes: include_bytes!("../assets/Duchess_Skill.png"),
@@ -518,7 +562,7 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         skill_kind: SkillKind::Timed,
         skill_cooldown: 12.0,
         skill_charges: 1,
-        ultimate_cooldown: 335.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
         discounted_ultimate: false,
         ultimate_full_cost: 1.0,
         skill_bytes: include_bytes!("../assets/Raider_Skill.png"),
@@ -530,7 +574,7 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         skill_kind: SkillKind::NoCooldown,
         skill_cooldown: 0.0,
         skill_charges: 1,
-        ultimate_cooldown: 335.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
         discounted_ultimate: false,
         ultimate_full_cost: 1.0,
         skill_bytes: include_bytes!("../assets/Revenant_Skill.png"),
@@ -542,7 +586,7 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         skill_kind: SkillKind::NoCooldown,
         skill_cooldown: 0.0,
         skill_charges: 1,
-        ultimate_cooldown: 335.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
         discounted_ultimate: false,
         ultimate_full_cost: 1.0,
         skill_bytes: include_bytes!("../assets/Recluse_Skill.png"),
@@ -554,7 +598,7 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         skill_kind: SkillKind::NoCooldown,
         skill_cooldown: 0.0,
         skill_charges: 1,
-        ultimate_cooldown: 335.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
         discounted_ultimate: false,
         ultimate_full_cost: 1.0,
         skill_bytes: include_bytes!("../assets/Executor_Skill.png"),
@@ -566,7 +610,7 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         skill_kind: SkillKind::Timed,
         skill_cooldown: 12.0,
         skill_charges: 1,
-        ultimate_cooldown: 335.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
         discounted_ultimate: false,
         ultimate_full_cost: 1.0,
         skill_bytes: include_bytes!("../assets/Scholar_Skill.png"),
@@ -578,7 +622,7 @@ const ROLE_CONFIGS: [RoleConfig; ROLE_COUNT] = [
         skill_kind: SkillKind::UndertakerBuff,
         skill_cooldown: 14.0,
         skill_charges: 1,
-        ultimate_cooldown: 335.0,
+        ultimate_cooldown: ULTIMATE_PASSIVE_FILL_SECONDS,
         discounted_ultimate: true,
         ultimate_full_cost: 0.7,
         skill_bytes: include_bytes!("../assets/Undertaker_Skill.png"),

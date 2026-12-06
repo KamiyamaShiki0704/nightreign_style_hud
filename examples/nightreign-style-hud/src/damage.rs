@@ -119,7 +119,16 @@ const UNDERTAKER_HURTBOX_RADIUS_MIN: f32 = 0.05;
 const UNDERTAKER_HURTBOX_RADIUS_MAX: f32 = 3.0;
 const UNDERTAKER_HURTBOX_RADIUS_INFLATED_MAX: f32 = 4.0;
 const UNDERTAKER_AUTO_DODGE_SUPPRESS_MS: usize = 650;
-const UNDERTAKER_AUTO_DODGE_REARM_MS: usize = 900;
+/// B61: 900 -> 400 ms, so a follow-up hit in a combo starts the next trance avoidance (NR rolls again on every hit).
+const UNDERTAKER_AUTO_DODGE_REARM_MS: usize = 400;
+/// Transplantation B56: NR enhanced-trance row. NR skips the hit of any holder of 709010 (nightreign.exe 0x43d337 ->
+/// 0x498c50), whoever runs the clock; the HKS core (Module/Nightfarer.lua) applies it for 15 s also when this DLL's gauge
+/// was not full (test builds), so the auto-dodge is armed on this row, not on the DLL's own 15 s buff timer.
+const SP_NR_ENHANCED_TRANCE: i32 = 709010;
+/// Undertaker trance rows logged by `log_undertaker_trance_state` (GA buff, NR trance / end / tier rows, dodge request).
+const UNDERTAKER_TRANCE_LOG_ROWS: [i32; 10] =
+    [880920, 880921, 709000, 709010, 709001, 709011, 709050, 709051, 709055, 880922];
+static UNDERTAKER_TRANCE_LOG_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
 // ER 2.7 dispatcher 0x449D30 passes these fields to Atk resolver 0xD24760.
 const UNDERTAKER_DAMAGE_ATK_ID_OFFSET: usize = 0x40;
 const UNDERTAKER_DAMAGE_ATK_TABLE_OFFSET: usize = 0x44;
@@ -246,11 +255,17 @@ struct DuchessReplayPayload {
 }
 
 impl DuchessReplayPayload {
-    fn scaled(self, rate: f32) -> Self {
+    fn scaled_for_replay(self, remainder: &mut [f64; 8]) -> Self {
+        // HP and status are integral. Carry fractional points to the next hit on this target.
+        let mut scale = |value: i32, channel: usize| {
+            let amount = f64::from(value.max(0)) * f64::from(DUCHESS_REPLAY_RATE) + remainder[channel];
+            remainder[channel] = amount.fract();
+            amount as i32
+        };
         Self {
-            hp_damage: scale_i32(self.hp_damage, rate),
-            status: self.status.map(|value| scale_i32(value, rate)),
-            super_armor_damage: (self.super_armor_damage.max(0.0) * rate).floor(),
+            hp_damage: scale(self.hp_damage, 0),
+            status: std::array::from_fn(|i| scale(self.status[i], i + 1)),
+            super_armor_damage: self.super_armor_damage.max(0.0) * DUCHESS_REPLAY_RATE,
         }
     }
 
@@ -288,11 +303,16 @@ fn install_damage_hook_once() {
             ilhook::x64::hook_closure_jmp_back(
                 hook_site,
                 |regs: *mut ilhook::x64::Registers| {
+                    hook_perf!("damage process");
                     let target_damage_module = (*regs).rcx as usize;
                     let damage_data = (*regs).r8 as usize;
                     DAMAGE_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
                     DAMAGE_HOOK_LAST_TARGET.store(target_damage_module, Ordering::Relaxed);
                     DAMAGE_HOOK_LAST_DATA.store(damage_data, Ordering::Relaxed);
+                    // B68: in a co-op session only hits the local player dealt (coop.rs).
+                    if !coop_damage_from_local(damage_data) {
+                        return;
+                    }
                     if let Some(element) = find_recluse_damage_element(damage_data) {
                         record_recluse_damage_element(target_damage_module, element);
                     }
@@ -376,7 +396,10 @@ fn undertaker_hit_dispatch_destination(
     regs: *mut ilhook::x64::Registers,
     original: usize,
 ) -> usize {
+    hook_perf!("hit dispatch");
     let regs = unsafe { &*regs };
+    note_blinkstake_hit(regs.rdx as usize, regs.rcx as usize, regs.r8 as usize);
+    note_local_player_hit(regs.rdx as usize, regs.rcx as usize, regs.r8 as usize);
     let target_damage_module = regs.rcx as usize;
     let damage_data = regs.r8 as usize;
     let local_damage_module = LOCAL_DAMAGE_MODULE.load(Ordering::Acquire);
@@ -395,7 +418,10 @@ fn undertaker_hit_dispatch_destination(
     );
 
     match action {
-        UndertakerHitDispatchAction::Forward => original,
+        UndertakerHitDispatchAction::Forward => {
+            coop_note_dispatch(damage_data, regs.rdx as usize);
+            original
+        }
         UndertakerHitDispatchAction::Reject => {
             reject_undertaker_hit_dispatch as *const () as usize
         }
@@ -444,8 +470,17 @@ fn undertaker_hit_dispatch_action(
     if pending || now_ms < suppress_until_ms {
         return UndertakerHitDispatchAction::Reject;
     }
-    if armed && sensor_active && now_ms >= rearm_at_ms && positive_damage {
-        return UndertakerHitDispatchAction::Trigger;
+    // build.md B61 (user test 2026-11-20: "under a chain of attacks the enhanced trance still takes a hit now and then"):
+    // NR's damage handler (0x43d337) skips every qualifying hit while 709010 is on, with no cooldown and no sensor. Here
+    // a hit that arrived after the suppression window but before the re-arm (650-900 ms after a dodge) was forwarded.
+    // While armed every positive hit is now rejected; it starts a new dodge once the re-arm time has passed (the inflated
+    // hurtbox sensor still catches hits early, but is no longer required).
+    let _ = sensor_active;
+    if armed && positive_damage {
+        if now_ms >= rearm_at_ms {
+            return UndertakerHitDispatchAction::Trigger;
+        }
+        return UndertakerHitDispatchAction::Reject;
     }
     UndertakerHitDispatchAction::Forward
 }
@@ -485,7 +520,7 @@ fn update_undertaker_auto_dodge_before_behavior() {
     };
 
     if UNDERTAKER_AUTO_DODGE_ARMED.load(Ordering::Acquire)
-        && !chr_has_speffect(&player.chr_ins, SP_UNDERTAKER_ENHANCED_SKILL_BUFF)
+        && !chr_has_speffect(&player.chr_ins, SP_NR_ENHANCED_TRANCE)
     {
         set_undertaker_auto_dodge_armed(false);
         clear_undertaker_dodge_effects(player);
@@ -648,6 +683,53 @@ fn undertaker_auto_dodge_probe() -> (bool, bool, bool, u32, u32) {
     )
 }
 
+/// Change key of the Undertaker trance diagnostics: row bits, DLL buff kind (0 none, 1 normal, 2 enhanced), armed,
+/// hook available, and the low bits of the contact / pulse counters.
+fn undertaker_trance_log_key(rows: u32, buff: u8, available: bool, armed: bool, contacts: u32, pulses: u32) -> u64 {
+    u64::from(rows & 0x3FF)
+        | (u64::from(buff & 3) << 10)
+        | (u64::from(armed) << 12)
+        | (u64::from(available) << 13)
+        | (u64::from(contacts & 0xFFFF) << 16)
+        | (u64::from(pulses & 0xFFFF) << 32)
+}
+
+/// Transplantation B56 diagnostics (render-thread sync, Undertaker only): one line whenever the trance rows, the DLL buff,
+/// the auto-dodge arming or its contact / pulse counters change. The HKS core cannot write this log, so its trance
+/// start / end / clean-up show here as row changes.
+fn log_undertaker_trance_state(player: &PlayerIns, buff: u8, buff_left: f32, gauge: f32) {
+    let mut rows = 0u32;
+    for (bit, sp) in UNDERTAKER_TRANCE_LOG_ROWS.iter().enumerate() {
+        if chr_has_speffect(&player.chr_ins, *sp) {
+            rows |= 1 << bit;
+        }
+    }
+    let (available, armed, sensor, contacts, pulses) = undertaker_auto_dodge_probe();
+    let key = undertaker_trance_log_key(rows, buff, available, armed, contacts, pulses);
+    if UNDERTAKER_TRANCE_LOG_LAST.swap(key, Ordering::Relaxed) == key {
+        return;
+    }
+    let on: Vec<String> = UNDERTAKER_TRANCE_LOG_ROWS
+        .iter()
+        .enumerate()
+        .filter(|(bit, _)| rows & (1 << bit) != 0)
+        .map(|(_, sp)| sp.to_string())
+        .collect();
+    let buff = match buff {
+        1 => "normal",
+        2 => "enhanced",
+        _ => "none",
+    };
+    log_line(format!(
+        "[nightfarer] undertaker trance: rows [{}] | dll buff {buff} {buff_left:.1} s, gauge {gauge:.2} | auto-dodge available {available} armed {armed} sensor {sensor} contacts {contacts} pulses {pulses}",
+        on.join(" ")
+    ));
+}
+
+fn reset_undertaker_trance_log() {
+    UNDERTAKER_TRANCE_LOG_LAST.store(u64::MAX, Ordering::Relaxed);
+}
+
 fn install_revenant_summon_range_hook_once() {
     INSTALL_REVENANT_SUMMON_RANGE_HOOK.call_once(|| {
         let program = Program::current();
@@ -662,6 +744,7 @@ fn install_revenant_summon_range_hook_once() {
             ilhook::x64::hook_closure_jmp_back(
                 hook_site,
                 |regs: *mut ilhook::x64::Registers| {
+                    hook_perf!("revenant summon range");
                     if !REVENANT_SUMMON_RANGE_ACTIVE.load(Ordering::Relaxed) {
                         return;
                     }
@@ -709,6 +792,7 @@ fn install_camera_directed_position_hook_once() {
             ilhook::x64::hook_closure_jmp_back(
                 hook_site,
                 |regs: *mut ilhook::x64::Registers| {
+                    hook_perf!("camera directed position");
                     apply_camera_directed_position_hook(regs);
                 },
                 ilhook::x64::CallbackOption::None,
@@ -739,6 +823,7 @@ fn install_multi_lock_bullet_hook_once() {
             ilhook::x64::hook_closure_jmp_back(
                 hook_site,
                 |regs: *mut ilhook::x64::Registers| {
+                    hook_perf!("bullet spawn");
                     apply_bullet_spawn_hook(regs);
                 },
                 ilhook::x64::CallbackOption::None,
@@ -855,14 +940,20 @@ fn apply_bullet_spawn_hook(regs: *mut ilhook::x64::Registers) {
     let bullet_id = unsafe {
         read_i32((spawn_data as usize) + BULLET_SPAWN_BULLET_ID_OFFSET)
     };
-    if bullet_id < 0 || MULTI_LOCK_BULLET_SPAWNING_CLONE.load(Ordering::Relaxed) {
+    if bullet_id < 0
+        || MULTI_LOCK_BULLET_SPAWNING_CLONE.load(Ordering::Relaxed)
+        || COOP_NATIVE_SPAWNING.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    if route_hookshot_claw_bullet(spawn_data as usize, bullet_id) {
         return;
     }
 
     let owner = unsafe { read_field_ins_handle((spawn_data as usize) + BULLET_SPAWN_OWNER_OFFSET) };
     let original_target =
         unsafe { read_field_ins_handle((spawn_data as usize) + BULLET_SPAWN_TARGET_OFFSET) };
-    let Some(target_plan) = multi_lock_bullet_targets(owner, original_target, manager) else {
+    let Some(target_plan) = multi_lock_bullet_targets(owner, original_target, manager, bullet_id) else {
         return;
     };
     record_multi_lock_spawn_hook_bullet_param(bullet_id);
@@ -899,6 +990,7 @@ fn multi_lock_bullet_targets(
     owner: FieldInsHandle,
     original_target: FieldInsHandle,
     bullet_manager: *mut CSBulletManager,
+    bullet_id: i32,
 ) -> Option<MultiLockBulletTargetPlan> {
     let Ok(world_chr_man) = (unsafe { WorldChrMan::instance() }) else {
         return None;
@@ -907,8 +999,11 @@ fn multi_lock_bullet_targets(
     let owner_is_player = owner == player.chr_ins.field_ins_handle;
     let owner_belongs_to_player = owner_is_player
         || bullet_owner_belongs_to_player(owner, player.chr_ins.field_ins_handle, bullet_manager);
+    // B68: the fallback (TAE weapon-behavior bullets do not carry the player as owner) also caught other players' and
+    // allies' bullets; in a co-op session it needs a local bullet event just before the spawn.
     let weapon_behavior_fallback = !owner_belongs_to_player
-        && multi_lock_weapon_behavior_fallback(world_chr_man, player.as_ref(), &owner, original_target);
+        && multi_lock_weapon_behavior_fallback(world_chr_man, player.as_ref(), &owner, original_target)
+        && coop_allow_unowned_bullet("multi-lock", bullet_id);
     if !owner_belongs_to_player && !weapon_behavior_fallback {
         return None;
     }
@@ -1418,6 +1513,13 @@ fn push_multi_lock_target(
 }
 
 fn apply_camera_directed_position_hook(regs: *mut ilhook::x64::Registers) {
+    apply_nr_velocity_position(regs);
+    if apply_blinkstake_steering(regs) {
+        return;
+    }
+    if apply_hookshot_steering(regs) {
+        return;
+    }
     let Some(player_physics) = active_camera_directed_player_physics() else {
         reset_camera_directed_vertical_bias();
         return;
@@ -1590,7 +1692,7 @@ fn set_xmm_f32(xmm: u128, lane: usize, value: f32) -> u128 {
     (xmm & mask) | ((value.to_bits() as u128) << shift)
 }
 
-fn record_duchess_replay_event(target_damage_module: usize, payload: DuchessReplayPayload) {
+fn record_duchess_replay_event(target_damage_module: usize, payload: DuchessReplayPayload, now: Instant) {
     if target_damage_module == 0 || !payload.has_effect() {
         return;
     }
@@ -1603,7 +1705,6 @@ fn record_duchess_replay_event(target_damage_module: usize, payload: DuchessRepl
         return;
     }
 
-    let now = Instant::now();
     if let Ok(mut events) = DUCHESS_REPLAY_HISTORY.lock() {
         events.retain(|event| {
             (now - event.created_at).as_secs_f32() <= DUCHESS_REPLAY_HISTORY_SECONDS
@@ -1620,29 +1721,99 @@ fn record_duchess_replay_event(target_damage_module: usize, payload: DuchessRepl
     }
 }
 
-fn duchess_replay_payload_for(
-    target_damage_module: usize,
-    now: Instant,
-) -> DuchessReplayPayload {
-    if target_damage_module == 0 {
-        return DuchessReplayPayload::default();
-    }
-    DUCHESS_REPLAY_HISTORY
-        .lock()
-        .map(|mut events| {
-            events.retain(|event| {
-                (now - event.created_at).as_secs_f32() <= DUCHESS_REPLAY_HISTORY_SECONDS
+fn duchess_replay_events_for(target_damage_module: usize, window_start: Instant, now: Instant) -> Vec<DuchessReplayEvent> {
+    DUCHESS_REPLAY_HISTORY.lock().map(|events| {
+        events.iter().copied().filter(|event| {
+            event.target_damage_module == target_damage_module
+                && (window_start..=now).contains(&event.created_at)
+        }).collect()
+    }).unwrap_or_default()
+}
+
+fn duchess_replay_window_start(now: Instant) -> Instant {
+    now - Duration::from_secs_f32(DUCHESS_REPLAY_HISTORY_SECONDS)
+}
+
+struct PendingDuchessHit {
+    target: FieldInsHandle,
+    damage_module: usize,
+    payload: DuchessReplayPayload,
+    due: Instant,
+}
+
+fn schedule_duchess_hits(
+    pending: &mut Vec<PendingDuchessHit>,
+    target: FieldInsHandle,
+    events: &[DuchessReplayEvent],
+    activation: Instant,
+) {
+    let start = duchess_replay_window_start(activation);
+    let mut remainder = [0.0; 8];
+    for event in events {
+        let payload = event.payload.scaled_for_replay(&mut remainder);
+        if payload.has_effect() {
+            pending.push(PendingDuchessHit {
+                target,
+                damage_module: event.target_damage_module,
+                payload,
+                due: activation + (event.created_at - start),
             });
-            let mut payload = DuchessReplayPayload::default();
-            for event in events
-                .iter()
-                .filter(|event| event.target_damage_module == target_damage_module)
-            {
-                payload.add(event.payload);
+        }
+    }
+}
+
+fn due_duchess_hits(pending: &mut Vec<PendingDuchessHit>, now: Instant) -> std::vec::Drain<'_, PendingDuchessHit> {
+    let count = pending.partition_point(|hit| hit.due <= now);
+    pending.drain(..count)
+}
+
+#[cfg(test)]
+mod duchess_hit_replay_tests {
+    use super::*;
+
+    #[test]
+    fn three_hits_replay_once_in_recorded_order_with_half_the_total_damage() {
+        let activation = Instant::now();
+        let start = duchess_replay_window_start(activation);
+        let events = [(0, 11), (700, 21), (3500, 30)].map(|(ms, hp)| DuchessReplayEvent {
+            created_at: start + Duration::from_millis(ms),
+            target_damage_module: 42,
+            payload: DuchessReplayPayload {
+                hp_damage: hp, status: [hp; 7], super_armor_damage: 3.0,
+            },
+        });
+        let mut pending = Vec::new();
+        schedule_duchess_hits(&mut pending, FieldInsHandle::none(), &events, activation);
+        let mut total = DuchessReplayPayload::default();
+        for (ms, expected) in [(0, Some(5)), (699, None), (700, Some(11)), (3499, None), (3500, Some(15)), (4000, None)] {
+            let hits: Vec<_> = due_duchess_hits(&mut pending, activation + Duration::from_millis(ms)).collect();
+            assert_eq!(hits.len(), usize::from(expected.is_some()));
+            if let Some(damage) = expected {
+                assert_eq!(hits[0].damage_module, 42);
+                assert_eq!(hits[0].payload.hp_damage, damage);
+                assert_eq!(hits[0].payload.status, [damage; 7]);
+                assert_eq!(hits[0].payload.super_armor_damage, 1.5);
+                total.add(hits[0].payload);
             }
-            payload
-        })
-        .unwrap_or_default()
+        }
+        assert_eq!(total.hp_damage, (11 + 21 + 30) / 2);
+        assert_eq!(total.status, [31; 7]);
+        assert_eq!(total.super_armor_damage, 4.5);
+    }
+
+    #[test]
+    fn changing_role_or_loading_discards_pending_hits() {
+        let now = Instant::now();
+        let mut state = ChargeState::new(now);
+        for refresh in [false, true] {
+            state.duchess_pending.push(PendingDuchessHit {
+                target: FieldInsHandle::none(), damage_module: 42,
+                payload: DuchessReplayPayload { hp_damage: 3, ..Default::default() }, due: now,
+            });
+            if refresh { state.begin_map_refresh() } else { state.reset_for_role(Some(Role::Guardian)) }
+            assert!(due_duchess_hits(&mut state.duchess_pending, now).next().is_none());
+        }
+    }
 }
 
 fn add_duchess_replay_ignore(target_damage_module: usize, payload: DuchessReplayPayload) {
@@ -1838,6 +2009,34 @@ fn target_recluse_damage_module(
     (damage_module != 0).then_some(damage_module)
 }
 
+const RECLUSE_MARK_MAX_TARGETS: usize = 16;
+
+fn recluse_nearby_marks(
+    world: &WorldChrMan,
+    locked_module: Option<usize>,
+) -> [Option<(RecluseElement, [f32; 2])>; RECLUSE_MARK_MAX_TARGETS] {
+    let mut marks = [None; RECLUSE_MARK_MAX_TARGETS];
+    let Some(player) = world.main_player.as_ref() else { return marks };
+    let origin = scholar_chr_physics_position(&player.chr_ins);
+    let nearby = world.chr_inses_by_distance().iter()
+        .map(|entry| unsafe { entry.chr_ins.as_ref() })
+        .filter(|enemy| scholar_reject_reason(enemy).is_none()
+            && distance_havok(origin, scholar_chr_physics_position(enemy)) <= 30.0)
+        .take(RECLUSE_MARK_MAX_TARGETS)
+        .filter_map(|enemy| {
+            let module = damage_module_from_chr_ins(enemy);
+            if Some(module) == locked_module { return None }
+            let element = lookup_recluse_damage_element(module)?;
+            let pos = project_character_marker_screen_pos(origin, character_head_marker_position(enemy))?;
+            Some((element, pos))
+        });
+    let capacity = RECLUSE_MARK_MAX_TARGETS - usize::from(locked_module.is_some());
+    for (slot, mark) in marks[..capacity].iter_mut().zip(nearby) {
+        *slot = Some(mark);
+    }
+    marks
+}
+
 fn locked_target_screen_pos(
     world_chr_man: &WorldChrMan,
     locked_on_enemy: &FieldInsHandle,
@@ -1875,20 +2074,36 @@ fn recluse_body_marker_position(target: &eldenring::cs::ChrIns) -> fromsoftware_
     )
 }
 
+/// Model AABB (min y, max y) or None when the chain is not there: hidden / unloaded characters (staged clones, debug
+/// souls) have a null chr_model_ins (B53: the BlinkStake camera cast walks every nearby character and crashed on one).
+fn recluse_model_aabb_y(target: &eldenring::cs::ChrIns) -> Option<(f32, f32)> {
+    use eldenring::cs::{CSChrModelIns, CSFD4LocationGxModelMatricesAndAabbExporter, CSFD4ModelItem};
+    unsafe {
+        let cmi = std::ptr::read(std::ptr::addr_of!(target.chr_model_ins) as *const *const CSChrModelIns);
+        if cmi.is_null() {
+            return None;
+        }
+        let item = std::ptr::read(std::ptr::addr_of!((*cmi).model_ins.model_item) as *const *const CSFD4ModelItem);
+        if item.is_null() {
+            return None;
+        }
+        let exporter = std::ptr::read(
+            std::ptr::addr_of!((*item).location_aabb_exporter) as *const *const CSFD4LocationGxModelMatricesAndAabbExporter,
+        );
+        if exporter.is_null() {
+            return None;
+        }
+        let aabb = &(*exporter).aabb;
+        Some((aabb.min.1, aabb.max.1))
+    }
+}
+
 fn recluse_body_marker_lift(target: &eldenring::cs::ChrIns, base_y: f32) -> f32 {
     let ctrl = target.chr_ctrl.as_ref();
     let physics = target.modules.as_ref().physics.as_ref();
     let hit_lift = physics.hit_height * RECLUSE_MARKER_HIT_HEIGHT_FACTOR;
-    let aabb = target
-        .chr_model_ins
-        .as_ref()
-        .model_ins
-        .model_item
-        .location_aabb_exporter
-        .as_ref()
-        .aabb;
-    let aabb_lift =
-        (aabb.min.1 + (aabb.max.1 - aabb.min.1) * RECLUSE_MARKER_AABB_HEIGHT_FACTOR) - base_y;
+    let aabb_lift = recluse_model_aabb_y(target)
+        .map_or(f32::NAN, |(min_y, max_y)| (min_y + (max_y - min_y) * RECLUSE_MARKER_AABB_HEIGHT_FACTOR) - base_y);
 
     match (
         valid_recluse_marker_lift(hit_lift),
@@ -2066,7 +2281,7 @@ fn resurrection_accumulation_teammate_screen_pos(
 ) -> Option<[f32; 2]> {
     project_character_marker_screen_pos(
         player_position,
-        resurrection_accumulation_teammate_marker_position(teammate),
+        character_head_marker_position(teammate),
     )
 }
 
@@ -2535,12 +2750,10 @@ fn scholar_los_filter_debug(target: &ChrIns, player: &PlayerIns) -> (f32, u32, u
     )
 }
 
-fn resurrection_accumulation_teammate_marker_position(
-    teammate: &ChrIns,
-) -> fromsoftware_shared::F32Vector4 {
-    let ctrl = teammate.chr_ctrl.as_ref();
+fn character_head_marker_position(chr: &ChrIns) -> fromsoftware_shared::F32Vector4 {
+    let ctrl = chr.chr_ctrl.as_ref();
     let tag_offset = ctrl.lock_on_chr_tag_dmypoly_offset;
-    let physics = teammate.modules.as_ref().physics.as_ref();
+    let physics = chr.modules.as_ref().physics.as_ref();
     let base = physics.position;
     let scale = ctrl.scale_size_y.abs().clamp(0.5, 4.0);
     let hit_height = if physics.hit_height.is_finite() && physics.hit_height > 0.1 {
@@ -2803,6 +3016,26 @@ mod undertaker_auto_dodge_tests {
     };
 
     #[test]
+    fn b56_arming_row_is_nr_enhanced_trance_and_log_key_tracks_every_input() {
+        assert_eq!(super::SP_NR_ENHANCED_TRANCE, 709010);
+        assert!(super::UNDERTAKER_TRANCE_LOG_ROWS.contains(&super::SP_NR_ENHANCED_TRANCE));
+        assert!(super::UNDERTAKER_TRANCE_LOG_ROWS.contains(&SP_UNDERTAKER_AUTO_DODGE_TRIGGER));
+        let key = super::undertaker_trance_log_key;
+        let base = key(0b10_0000_0100, 1, true, false, 0, 0);
+        for other in [
+            key(0b10_0000_0101, 1, true, false, 0, 0),
+            key(0b10_0000_0100, 2, true, false, 0, 0),
+            key(0b10_0000_0100, 1, false, false, 0, 0),
+            key(0b10_0000_0100, 1, true, true, 0, 0),
+            key(0b10_0000_0100, 1, true, false, 1, 0),
+            key(0b10_0000_0100, 1, true, false, 0, 1),
+        ] {
+            assert_ne!(base, other);
+        }
+        assert_ne!(base, u64::MAX);
+    }
+
+    #[test]
     fn incoming_atk_key_uses_native_offsets_and_keeps_no_payload_pointer() {
         let mut payload = [0u8; 0x48];
         payload[0x40..0x44].copy_from_slice(&2110460i32.to_le_bytes());
@@ -2898,28 +3131,26 @@ mod undertaker_auto_dodge_tests {
     }
 
     #[test]
-    fn only_local_positive_sensor_contacts_trigger() {
-        let trigger = undertaker_hit_dispatch_action(
-            0x1000, 0x1000, true, true, true, false, 100, 0, 0,
+    fn only_local_positive_armed_hits_trigger_and_armed_hits_never_go_through() {
+        // armed, positive, re-armed: a dodge, with or without the early sensor (B61: NR decides on the real hit)
+        for sensor in [true, false] {
+            assert_eq!(
+                undertaker_hit_dispatch_action(0x1000, 0x1000, true, true, sensor, false, 100, 0, 0),
+                UndertakerHitDispatchAction::Trigger,
+            );
+        }
+        // B61: armed but not re-armed yet (the old 650-900 ms gap): rejected, not forwarded
+        assert_eq!(
+            undertaker_hit_dispatch_action(0x1000, 0x1000, true, true, true, false, 100, 0, 200),
+            UndertakerHitDispatchAction::Reject,
         );
-        assert_eq!(trigger, UndertakerHitDispatchAction::Trigger);
-
         for action in [
-            undertaker_hit_dispatch_action(
-                0x2000, 0x1000, true, true, true, false, 100, 0, 0,
-            ),
-            undertaker_hit_dispatch_action(
-                0x1000, 0x1000, false, true, true, false, 100, 0, 0,
-            ),
-            undertaker_hit_dispatch_action(
-                0x1000, 0x1000, true, false, true, false, 100, 0, 0,
-            ),
-            undertaker_hit_dispatch_action(
-                0x1000, 0x1000, true, true, false, false, 100, 0, 0,
-            ),
-            undertaker_hit_dispatch_action(
-                0x1000, 0x1000, true, true, true, false, 100, 0, 200,
-            ),
+            // another character's hit
+            undertaker_hit_dispatch_action(0x2000, 0x1000, true, true, true, false, 100, 0, 0),
+            // no damage
+            undertaker_hit_dispatch_action(0x1000, 0x1000, false, true, true, false, 100, 0, 0),
+            // not in the enhanced trance
+            undertaker_hit_dispatch_action(0x1000, 0x1000, true, false, true, false, 100, 0, 0),
         ] {
             assert_eq!(action, UndertakerHitDispatchAction::Forward);
         }

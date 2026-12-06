@@ -637,8 +637,10 @@ at your option.
 
 ## Notes And Known Limits
 
-- The native summon HUD is not fully disabled yet; Revenant uses the custom HUD
-  alongside the remaining native Buddy UI.
+- Revenant: the native spirit-ash/Buddy panel (menu `01_000_fe.gfx` "Buddy") is
+  cleared by a hook right after the engine rewrites it each frame (2.7.2 0x773053,
+  bytes verified at install, Revenant only); the NR-style left family panel shows
+  during the summon stance (880554) or while a family member is present.
 - Duchess replay phantom visuals are still TODO.
 - Scholar ally-reflect coverage is stable for Scholar-self reflection; full
   teammate-hit reflection can still be expanded.

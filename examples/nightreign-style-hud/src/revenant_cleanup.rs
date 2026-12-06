@@ -47,21 +47,110 @@ static SUPPORTED: LazyLock<bool> = LazyLock::new(|| {
     )
 });
 
+/// Transplantation B69 (release cleanup): the diagnostic log is written only when `nightfarer_debug.ini` next to this
+/// DLL says `log=1`; otherwise only lines that report a broken install (hook/patch failed or skipped) are kept.
+fn module_dir() -> Option<std::path::PathBuf> {
+    let module = MODULE.load(Ordering::Relaxed);
+    if module == 0 {
+        return None;
+    }
+    let mut path = [0u16; 32768];
+    let len = unsafe { GetModuleFileNameW(Some(HMODULE(module as *mut _)), &mut path) } as usize;
+    if len == 0 || len >= path.len() {
+        return None;
+    }
+    std::path::PathBuf::from(String::from_utf16_lossy(&path[..len]))
+        .parent()
+        .map(|dir| dir.to_path_buf())
+}
+
+/// `key=1` on a line of the ini text (`;` comments).
+pub(crate) fn ini_flag_from(text: &str, key: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with(';')
+            && line
+                .split_once('=')
+                .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case(key) && v.trim() == "1")
+    })
+}
+
+static DEBUG_INI: LazyLock<Option<String>> = LazyLock::new(|| {
+    module_dir().and_then(|dir| std::fs::read_to_string(dir.join("nightfarer_debug.ini")).ok())
+});
+
+/// A `key=1` switch of `nightfarer_debug.ini` (read once).
+pub(crate) fn debug_flag(key: &str) -> bool {
+    DEBUG_INI.as_deref().is_some_and(|text| ini_flag_from(text, key))
+}
+
+static DEBUG_LOG: LazyLock<bool> = LazyLock::new(|| debug_flag("log"));
+
+/// build.md B85: per-frame diagnostics run only while the log is on (`log=1`).
+pub(crate) fn log_enabled() -> bool {
+    *DEBUG_LOG
+}
+
+/// `key=0` on a line of the ini text.
+pub(crate) fn ini_off_from(text: &str, key: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with(';')
+            && line
+                .split_once('=')
+                .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case(key) && v.trim() == "0")
+    })
+}
+
+static LIVE_INI: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+static LIVE_OFF_SEEN: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
+
+/// build.md B72: a feature switch of `nightfarer_debug.ini` that is read again every 2 s, so it can be changed while
+/// the game runs (A/B within one fight). True when the file says `key=0`; a change is logged once.
+pub(crate) fn live_off(key: &'static str) -> bool {
+    let off = {
+        let Ok(mut ini) = LIVE_INI.try_lock() else { return false };
+        if ini.as_ref().is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(2)) {
+            let text = module_dir()
+                .and_then(|dir| std::fs::read_to_string(dir.join("nightfarer_debug.ini")).ok())
+                .unwrap_or_default();
+            *ini = Some((Instant::now(), text));
+        }
+        ini.as_ref().is_some_and(|(_, text)| ini_off_from(text, key))
+    };
+    if let Ok(mut seen) = LIVE_OFF_SEEN.try_lock() {
+        match seen.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, last)) if *last != off => {
+                *last = off;
+                log(format_args!("[perf] live switch {key} -> {}", if off { "off" } else { "on" }));
+            }
+            Some(_) => {}
+            None => {
+                seen.push((key, off));
+                if off {
+                    log(format_args!("[perf] live switch {key} -> off"));
+                }
+            }
+        }
+    }
+    off
+}
+
+pub(crate) fn always_logged(text: &str) -> bool {
+    text.contains(" failed") || text.contains("skipped") || text.contains("not ER 2.7.2")
+}
+
 pub(crate) fn log(message: impl std::fmt::Display) {
+    if MODULE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let text = message.to_string();
+    if !*DEBUG_LOG && !always_logged(&text) {
+        return;
+    }
     let Ok(mut file) = LOG.lock() else { return };
     if file.is_none() {
-        let module = MODULE.load(Ordering::Relaxed);
-        if module == 0 {
-            return;
-        }
-        let mut path = [0u16; 32768];
-        let len =
-            unsafe { GetModuleFileNameW(Some(HMODULE(module as *mut _)), &mut path) } as usize;
-        if len == 0 || len >= path.len() {
-            return;
-        }
-        let path = std::path::PathBuf::from(String::from_utf16_lossy(&path[..len]));
-        let Some(dir) = path.parent() else { return };
+        let Some(dir) = module_dir() else { return };
         *file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -69,7 +158,7 @@ pub(crate) fn log(message: impl std::fmt::Display) {
             .ok();
     }
     if let Some(file) = file.as_mut() {
-        let _ = writeln!(file, "[revenant] {message}");
+        let _ = writeln!(file, "[revenant] {text}");
         let _ = file.flush();
     }
 }
@@ -213,6 +302,9 @@ fn is_frame_end(group: u32) -> bool {
 }
 
 pub(crate) fn frame_end(data: &FD4TaskData) {
+    super::phase_mark(11);
+    static PERF_SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let _perf = super::HookPerf::new(*PERF_SLOT.get_or_init(|| super::hook_perf_slot("task frame-end (retirement)")));
     if !is_frame_end(data.task_group_id) {
         return;
     }
@@ -257,6 +349,14 @@ pub(crate) fn frame_end(data: &FD4TaskData) {
             | super::chr_lifecycle::DestroyOutcome::NotFound => {
                 state.staged.swap_remove(index);
             }
+            // build.md B66: the engine released it itself (e.g. a bonfire rest); its deferred deletion frees it.
+            super::chr_lifecycle::DestroyOutcome::EngineReleasing => {
+                log(format_args!(
+                    "phase=abandoned handle={} reason=engine-released-it-natively; no free",
+                    item.handle
+                ));
+                state.staged.swap_remove(index);
+            }
             _ => {
                 log(format_args!(
                     "phase=refused handle={} outcome={outcome}; retry=1s",
@@ -270,9 +370,12 @@ pub(crate) fn frame_end(data: &FD4TaskData) {
 }
 
 pub(crate) fn installed() {
+    // build.md B66: locate WorldChrMan's release list now (one code scan) rather than at the first retirement.
     log(format_args!(
-        "init retirement=Summon-01491ed supported_ww271={} dispatch=168-or-0x900000a8",
-        *SUPPORTED
+        "init retirement=Summon-01491ed supported_ww271={} dispatch=168-or-0x900000a8 release_list_begin={}",
+        *SUPPORTED,
+        super::chr_lifecycle::release_list_begin()
+            .map_or_else(|| "not found (retirement refuses to free)".to_string(), |o| format!("{o:#x}"))
     ));
 }
 
