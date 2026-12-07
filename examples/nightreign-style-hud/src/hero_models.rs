@@ -46,7 +46,7 @@ const HERO_MODEL_DUMMY_TABLE: &[(i32, i32, i32)] = &[
     (880800, HERO_NO_MODEL, -1),       // Scholar: ultimate wp_a_5982 (719 slot 3 -> 454); bone-bound skill weapon not shown
     (880600, 443, HERO_NO_MODEL),      // Recluse: skill wp_a_5961 (orb anchors only, dummies 301-303 = category 5 -> 5301-5303), NR WepAbsorpPos 453 -> GA 443
     (880900, -1, -1),                  // Undertaker: trance veil wp_a_5991 skeleton-bound while the trance rows are on (HERO_MODEL_SKELETON_WINDOW); hammer wp_a_5992 only in its 719 windows (dummy 20)
-    (880700, 30, HERO_NO_MODEL),       // Executor: katana wp_a_5971 hangs at the left hip (dummy 30) outside its 719 windows and follows the animation inside them, as NR shows it (user screenshots 2026-12-06); B87's model-1 mesh wp_a_5972 (weapon 88971000) rendered as a second bare blade and is not shown
+    (880700, 444, HERO_NO_MODEL),      // Executor: katana wp_a_5971 hangs at the left hip outside its 719 windows and follows the animation inside them, as NR shows it (user screenshots 2026-12-06); B87's model-1 mesh wp_a_5972 (weapon 88971000) rendered as a second bare blade and is not shown. B90: NR WepAbsorpPos 570 hangs it at 2454 = dummy 454 of the Executor armor bd_m_5070 (edge up), added to GA c0000 as 444; ER katana dummy 30 has the opposite forward (edge down)
     (880500, -1, HERO_NO_MODEL),       // Revenant: harp wp_a_5951 (719 slot 2 -> 454 in every Necromance clip); ult/extra models not ported
 ];
 
@@ -199,6 +199,7 @@ fn hero_719_dummy(nr: i32) -> i32 {
         451 => 441,
         452 => 442,
         453 => 443,
+        2454 => 444, // NR category 2 (body armor bd_m_5070) dummy 454: Executor katana hang point, GA c0000 444
         d => d,
     }
 }
@@ -571,8 +572,9 @@ mod hero_skeleton_window_tests {
     #[test]
     fn b88_executor_katana_hangs_on_the_hip_outside_its_windows() {
         let entry = HERO_MODEL_DUMMY_TABLE.iter().find(|(m, _, _)| *m == 880700).unwrap();
-        // one model: the katana on dummy 30 (left hip); the B87 model-1 mesh in the ultimate slot is not shown
-        assert_eq!((entry.1, entry.2), (30, HERO_NO_MODEL));
+        // one model: the katana on dummy 444 (left hip, NR armor point 2454); the B87 model-1 mesh in the ultimate slot is not shown
+        assert_eq!((entry.1, entry.2), (444, HERO_NO_MODEL));
+        assert_eq!(hero_719_dummy(2454), 444, "NR armor hang point -> GA c0000 444 (B90, edge up)");
         assert!(HERO_MODEL_STATIC_OUTSIDE_719.contains(&(880700, 0)));
         assert!(!HERO_MODEL_STATIC.contains(&(880700, 0)), "the katana follows the character animation in its windows");
         for (marker, slot) in HERO_MODEL_STATIC.iter().chain(HERO_MODEL_STATIC_OUTSIDE_719) {
