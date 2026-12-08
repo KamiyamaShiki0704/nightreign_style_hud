@@ -607,6 +607,12 @@ impl ChargeState {
         ) = {
             let player = world_chr_man.main_player.as_mut()?;
             update_local_damage_module(player);
+            // B92/B93: NR wall jump / climb markers for the HKS (nr_walljump.rs); runs with or without a role
+            nr_walljump_frame(player, now);
+            // B93h: NR physics jump rows for Nightfarers (nr_velocity.rs)
+            nr_jump_velocity_frame(player);
+            // B93: the game walk key held -> marker 884135 (nr_walkkey.rs; core-sprint tap = sprint toggle)
+            nr_walkkey_frame(player, now);
             let active_effects = player
                 .chr_ins
                 .special_effect

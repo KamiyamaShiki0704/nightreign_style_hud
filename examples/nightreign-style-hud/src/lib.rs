@@ -74,6 +74,9 @@ include!("duchess_vanish.rs");
 include!("duchess_phantom.rs");
 include!("nr_blinkstake.rs");
 include!("nr_velocity.rs");
+// Transplantation B92: NR wall jump / ledge climb engine inputs (env 710/711, ContactWallAngle).
+include!("nr_walljump.rs");
+include!("nr_walkkey.rs");
 include!("hud.rs");
 include!("roles.rs");
 include!("relics.rs");

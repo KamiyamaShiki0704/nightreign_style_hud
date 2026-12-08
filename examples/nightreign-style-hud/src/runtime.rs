@@ -120,6 +120,12 @@ fn install_ironeye_runtime_tasks_once() {
         std::mem::forget(menu_man);
         std::mem::forget(post_scaleform);
         std::mem::forget(draw_pre);
+        // B93r: NR climb start in the same frame the HKS picks Climb_*_Start (nr_walljump.rs)
+        let climb_pre_physics = task_imp.run_recurring(
+            nr_climb_pre_physics_task as fn(&FD4TaskData),
+            CSTaskGroupIndex::ChrIns_PrePhysics,
+        );
+        std::mem::forget(climb_pre_physics);
         let retirement = task_imp.run_recurring(
             revenant_cleanup::frame_end as fn(&FD4TaskData),
             CSTaskGroupIndex::FrameEnd,
@@ -152,6 +158,15 @@ fn update_nightfarer_input_before_behavior() {
         update_native_fookshot(world_chr_man);
     } else {
         update_hookshot_pull(world_chr_man);
+    }
+}
+
+fn nr_climb_pre_physics_task(_: &FD4TaskData) {
+    let Ok(world_chr_man) = (unsafe { WorldChrMan::instance_mut() }) else {
+        return;
+    };
+    if let Some(player) = world_chr_man.main_player.as_mut() {
+        nr_walljump_prephysics(player);
     }
 }
 

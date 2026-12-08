@@ -788,7 +788,7 @@ fn vk_for_mouse(button: u32) -> Option<i32> {
     }
 }
 
-fn game_has_focus() -> bool {
+pub(crate) fn game_has_focus() -> bool {
     let window = unsafe { GetForegroundWindow() };
     if window.is_null() {
         return false;
@@ -960,6 +960,20 @@ unsafe fn find_import_slot(base: usize, dll: &[u8], target: usize) -> Option<usi
     }
 }
 
+/// build.md B93: a game pad code of the key configuration (key_conflict.rs: 2000-2011 buttons, 3000/3001 L2/R2) held
+/// on the first XInput pad.
+pub(crate) fn game_pad_code_down(code: i32) -> bool {
+    let button = match code {
+        2000..=2009 => (code - 1999) as u32,
+        2010 => 13,
+        2011 => 14,
+        3000 => 11,
+        3001 => 12,
+        _ => return false,
+    };
+    xinput_get_state().is_some_and(|pad| controller_down(button, &pad))
+}
+
 fn controller_down(button: u32, pad: &XInputState) -> bool {
     let g = &pad.gamepad;
     let mask = match button {
@@ -1005,6 +1019,11 @@ struct FrameState {
 
 static FRAME_STATE: Mutex<FrameState> =
     Mutex::new(FrameState { pulse_left: [0; 2], held_applied: [false; 2], queued: [0; 2], queued_anim: [0; 2], chord_latch: [false; 2] });
+
+/// B93h: any Nightfarer role marker (880000 + 100 * i) on the player.
+pub(crate) fn is_nightfarer(player: &eldenring::cs::PlayerIns) -> bool {
+    player.chr_ins.special_effect.entries().any(|e| (0..10).any(|i| e.param_id == ROLE_MARKER_BASE + i * 100))
+}
 
 /// Current TimeAct animation and its play time. Entry +0x8 is this frame's time (`play_time2`, private in
 /// fromsoftware-rs; +0x4 is the previous frame's), the time base of the TAE events (ER 0x4310b0 -> 0x42dc90).
