@@ -758,6 +758,7 @@ impl ChargeState {
             delta,
         ));
         if config.role == Role::Raider {
+            raider_stele_unstick(player, anim, now);
             if crate::revenant_cleanup::log_enabled() {
                 raider_stele_diag(player, anim, now);
             }
@@ -5289,16 +5290,97 @@ static RAIDER_STELE_DIAG: Mutex<(u32, i32, Option<Instant>, Option<Instant>, Opt
 const RAIDER_ULTIMATE_ANIM: i32 = 640000;
 static RAIDER_STELE_MARKERS_SEEN: AtomicU32 = AtomicU32::new(0);
 
+/// build.md B91: the stele (AEG302_000, footprint 5.4 x 4.6 m, top 5.04 m above its base) rises under the Raider like
+/// NR (bullet 889040007 falls from dummy 250, 1.51 m straight above the character root) and usually lifts them onto its
+/// top. Sometimes the rise does not push the character proxy and the Raider stays inside the shell (remote logs
+/// 2026-12-08: no height change after the spawn, walking inside ~2.5 m for seconds; flat ground too). Own steles only
+/// (spawned within RAIDER_STELE_OWN_SECS of our 640000): from RAIDER_STELE_SETTLE to RAIDER_STELE_WATCH after the spawn,
+/// a Raider still within RAIDER_STELE_INNER of the spawn point (inscribed circle) and below base + 4 m is put on the
+/// top, once per stele.
+static RAIDER_STELE_UNSTICK: Mutex<(u32, Option<(HavokPosition, Instant, bool)>, Option<Instant>)> =
+    Mutex::new((0, None, None));
+const RAIDER_STELE_OWN_SECS: f32 = 4.0;
+const RAIDER_STELE_SETTLE: f32 = 1.5;
+const RAIDER_STELE_WATCH: f32 = 8.0;
+const RAIDER_STELE_INNER: f32 = 2.2;
+const RAIDER_STELE_INSIDE_BELOW: f32 = 4.0;
+const RAIDER_STELE_TOP: f32 = 5.3;
+
+fn raider_stele_unstick(player: &mut eldenring::cs::PlayerIns, anim: i32, now: Instant) {
+    let Ok(mut u) = RAIDER_STELE_UNSTICK.try_lock() else { return };
+    if anim == RAIDER_ULTIMATE_ANIM {
+        u.2 = Some(now);
+    }
+    let pos = player.chr_ins.modules.physics.position;
+    let spawns = RAIDER_STELE_SPAWNS.load(Ordering::Relaxed);
+    if spawns != u.0 {
+        u.0 = spawns;
+        let own = u.2.is_some_and(|t| (now - t).as_secs_f32() <= RAIDER_STELE_OWN_SECS);
+        if own && pos.0.is_finite() && pos.1.is_finite() && pos.2.is_finite() {
+            u.1 = Some((pos, now, false));
+        }
+    }
+    let Some((base, at, done)) = u.1 else { return };
+    let age = (now - at).as_secs_f32();
+    if age > RAIDER_STELE_WATCH {
+        u.1 = None;
+        return;
+    }
+    if done || age < RAIDER_STELE_SETTLE {
+        return;
+    }
+    let horizontal = ((pos.0 - base.0).powi(2) + (pos.2 - base.2).powi(2)).sqrt();
+    let lift = pos.1 - base.1;
+    if !(horizontal <= RAIDER_STELE_INNER && lift > -1.0 && lift < RAIDER_STELE_INSIDE_BELOW) {
+        return;
+    }
+    let top = HavokPosition(pos.0, base.1 + RAIDER_STELE_TOP, pos.2, pos.3);
+    let physics = player.chr_ins.modules.as_mut().physics.as_mut();
+    physics.position = top;
+    physics.last_update_position = top;
+    physics.chr_proxy_pos_update_requested = true;
+    u.1 = Some((base, at, true));
+    log_line(format!(
+        "[nightfarer] raider stele: Raider inside the stele {:.1} s after the spawn ({horizontal:.2} m from its centre, {lift:.2} m above its base) -> placed on top",
+        age
+    ));
+}
+
 fn raider_stele_rows(player: &eldenring::cs::PlayerIns) -> String {
-    let rows: Vec<String> = player
-        .chr_ins
-        .special_effect
-        .entries()
-        .map(|e| e.param_id)
-        .filter(|id| (889140000..889150000).contains(id) || *id == 1413000)
-        .map(|id| id.to_string())
-        .collect();
-    if rows.is_empty() { "none".into() } else { rows.join(",") }
+    // build.md B91: a remote machine has 889140008 on the player but shows no icon and no buff. Print the row the
+    // game really loaded (icon, attack rate, vfx, category/priority) with the entry timers, every other entry of the
+    // same spCategory 201 (same-category rows compete), the number of entries with an icon, and the native HUD state.
+    let mut rows = Vec::new();
+    let mut same_category = Vec::new();
+    let (mut total, mut with_icon) = (0usize, 0usize);
+    for e in player.chr_ins.special_effect.entries() {
+        total += 1;
+        let id = e.param_id;
+        let param = e.param_data.map(|p| unsafe { p.as_ref() });
+        if param.is_some_and(|p| p.icon_id() >= 0) {
+            with_icon += 1;
+        }
+        if (889140000..889150000).contains(&id) || id == 1413000 {
+            rows.push(match param {
+                Some(p) => format!(
+                    "{id}[icon {} atk {:.3} vfx {} cat {}/{} t {:.1}/{:.1}]",
+                    p.icon_id(), p.physics_attack_rate(), p.vfx_id(), p.sp_category(), p.category_priority(),
+                    e.removal_timer, e.duration
+                ),
+                None => format!("{id}[no row]"),
+            });
+        } else if let Some(p) = param.filter(|p| p.sp_category() == 201) {
+            same_category.push(format!("{id}:{}", p.category_priority()));
+        }
+    }
+    let hud = unsafe { eldenring::cs::CSFeManImp::instance() }
+        .map(|fe_man| format!("{:?}", fe_man.hud_state))
+        .unwrap_or_else(|_| "?".into());
+    format!(
+        "{} | cat201 {} | entries {total} icons {with_icon} hud {hud}",
+        if rows.is_empty() { "none".into() } else { rows.join(",") },
+        if same_category.is_empty() { "none".into() } else { same_category.join(",") }
+    )
 }
 
 fn raider_stele_diag(player: &mut eldenring::cs::PlayerIns, anim: i32, now: Instant) {
