@@ -31,9 +31,55 @@ const NIGHTFARER_SLOT_WEAPONS: &[(i32, i32, i32)] = &[
 /// ChrAsm id -> 0xd57aa0), so slot 10 holds 88970000 + level and the attack uses ReinforceParamWeapon 8000 + level
 /// (GA rows 8000-8025: physical x1 -> x2.45, correction x1 -> x1.8). The level is the main weapon's
 /// ReinforceParamWeapon.maxReinforceLevel (the smithing-stone equivalent: somber +10 rows say 25).
-const LEVEL_FOLLOWS_MAIN_HAND: &[i32] = &[88970000];
+/// B94 (user 2026-12-09): every hero weapon follows the player's progress instead of the main hand: the level is
+/// PlayerGameData.matching_weapon_level (the highest weapon level ever held, smithing-stone scale, the value ER
+/// matchmaking uses), or the main-hand level when that is higher. All hero weapon rows use ReinforceParamWeapon
+/// type 0 (ER standard, +0..+25); their base and correction were rescaled to NR's end-game ratio (build.md B94).
 const HERO_WEAPON_MAX_LEVEL: i32 = 25;
-static HERO_WEAPON_LEVEL_LOGGED: AtomicI32 = AtomicI32::new(0);
+static HERO_WEAPON_LEVEL_LOGGED: AtomicI32 = AtomicI32::new(-1);
+/// B94: the Revenant family (BuddyParam 27000000/27100000/27200000) grows like an ER spirit ash: every
+/// dopingSpEffect_lv* field points at ER's ash doping row 290000 + PlayerGameData.matchmaking_spirit_ashes_level
+/// (the highest ash upgrade held, 0..10), so the native summon applies it whatever level it picks.
+const FAMILY_DOPING_BASE: i32 = 290000;
+const FAMILY_ASH_MAX_LEVEL: i32 = 10;
+static FAMILY_DOPING_APPLIED: AtomicI32 = AtomicI32::new(-1);
+
+/// (highest weapon level 0..25, highest spirit ash level 0..10) from the player's game data.
+fn player_progress_levels(player: &PlayerIns) -> (i32, i32) {
+    let data = unsafe { player.player_game_data.as_ref() };
+    (i32::from(data.matching_weapon_level), i32::from(data.matchmaking_spirit_ashes_level))
+}
+
+/// Points the family BuddyParam doping fields at the ash row for `level` (only when the level changes).
+fn update_family_doping(level: i32) {
+    let level = level.clamp(0, FAMILY_ASH_MAX_LEVEL);
+    if FAMILY_DOPING_APPLIED.load(Ordering::Relaxed) == level {
+        return;
+    }
+    let Ok(repository) = (unsafe { SoloParamRepository::instance_mut() }) else { return };
+    let doping = FAMILY_DOPING_BASE + level;
+    let mut rows = 0;
+    for id in REVENANT_BUDDY_PARAM_IDS {
+        if let Some(row) = repository.get_mut::<BuddyParam>(id) {
+            row.set_doping_sp_effect_lv0(doping);
+            row.set_doping_sp_effect_lv1(doping);
+            row.set_doping_sp_effect_lv2(doping);
+            row.set_doping_sp_effect_lv3(doping);
+            row.set_doping_sp_effect_lv4(doping);
+            row.set_doping_sp_effect_lv5(doping);
+            row.set_doping_sp_effect_lv6(doping);
+            row.set_doping_sp_effect_lv7(doping);
+            row.set_doping_sp_effect_lv8(doping);
+            row.set_doping_sp_effect_lv9(doping);
+            row.set_doping_sp_effect_lv10(doping);
+            rows += 1;
+        }
+    }
+    if rows == REVENANT_BUDDY_PARAM_IDS.len() {
+        FAMILY_DOPING_APPLIED.store(level, Ordering::Relaxed);
+        log_line(format!("[nightfarer] revenant family doping -> {doping} (highest spirit ash +{level})"));
+    }
+}
 
 /// Smithing-stone level (0-25) of the weapon in the main hand (the left one when it is two-handed).
 fn main_hand_reinforce_level(player: &PlayerIns) -> i32 {
@@ -220,7 +266,12 @@ fn update_nightfarer_slots(player: &mut PlayerIns) {
     // build.md B72: nightfarer_debug.ini hero_models=0 (live) keeps the hero weapon models unloaded
     update_hero_models(player, if revenant_cleanup::live_off("hero_models") { None } else { active });
     update_executor_moveset(player);
+    let (matching_level, ash_level) = player_progress_levels(player);
     let main_level = main_hand_reinforce_level(player);
+    let hero_level = matching_level.max(main_level).clamp(0, HERO_WEAPON_MAX_LEVEL);
+    if active.is_some_and(|(marker, _, _)| marker == 880500) {
+        update_family_doping(ash_level);
+    }
     let ids = &mut player.chr_asm.equipment_param_ids;
     // B58: a hero weapon may carry a reinforcement level (+0..+25 in the last two digits, like any ChrAsm weapon id).
     let ours = |v: i32| {
@@ -230,14 +281,13 @@ fn update_nightfarer_slots(player: &mut PlayerIns) {
     match active {
         Some((_, skill, ultimate)) => {
             for (slot, base) in [(SLOT_SKILL, skill), (SLOT_ULTIMATE, ultimate)] {
-                let weapon = if base > 0 && LEVEL_FOLLOWS_MAIN_HAND.contains(&base) {
-                    let level = main_level.clamp(0, HERO_WEAPON_MAX_LEVEL);
-                    if HERO_WEAPON_LEVEL_LOGGED.swap(base + level + 1, Ordering::Relaxed) != base + level + 1 {
+                let weapon = if base > 0 {
+                    if slot == SLOT_SKILL && HERO_WEAPON_LEVEL_LOGGED.swap(base + hero_level, Ordering::Relaxed) != base + hero_level {
                         log_line(format!(
-                            "[nightfarer] hero weapon {base} reinforced +{level} (main-hand weapon level, smithing-stone scale)"
+                            "[nightfarer] hero weapons +{hero_level} (highest weapon level {matching_level}, main hand {main_level}; spirit ash +{ash_level})"
                         ));
                     }
-                    base + level
+                    base + hero_level
                 } else {
                     base
                 };
